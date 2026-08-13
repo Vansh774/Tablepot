@@ -1,11 +1,10 @@
 # projector_preview.py
 """
 Projector Preview Widget for Interactive Tabletop Dashboard.
-Simulates tabletop surface, interactive glowing targets, target spawning/disappearance,
-mouse tracking, layout editing, and test pattern mode.
+Renders tabletop surface with interactive glowing targets backed by the shared GameController.
+All game state (targets, score, running/paused) lives in GameController — this widget only renders.
 """
 
-import random
 import math
 from PySide6.QtCore import Qt, QPoint, QRectF, Signal
 from PySide6.QtGui import QPainter, QColor, QPen, QBrush, QRadialGradient, QFont
@@ -14,75 +13,33 @@ from PySide6.QtWidgets import (
     QDialog, QRadioButton, QButtonGroup
 )
 
-
-COLOR_PRESETS = [
-    ("RED", "#ff1744"),
-    ("BLUE", "#00d2ff"),
-    ("GREEN", "#00e676"),
-    ("YELLOW", "#ffd600"),
-    ("PURPLE", "#ab47bc"),
-    ("CYAN", "#00e5ff"),
-    ("ORANGE", "#ff9100"),
-]
-
-
-class TargetItem:
-    def __init__(self, target_id: str, label: str, color_hex: str, x: float, y: float, radius: float = 24.0):
-        self.target_id = target_id
-        self.label = label
-        self.color_hex = color_hex
-        self.x = x  # normalized (0.0 to 1.0)
-        self.y = y  # normalized (0.0 to 1.0)
-        self.radius = radius
-        self.active = True
-        self.visible = True
-        self.is_hovered = False
-
-    def get_color(self) -> QColor:
-        return QColor(self.color_hex)
+from game import GameController
 
 
 class ProjectorCanvasWidget(QWidget):
-    target_hit = Signal(str, str, float, float) # target_id, label, norm_x, norm_y
-    missed_click = Signal(float, float)          # norm_x, norm_y
-    layout_changed = Signal()
+    """
+    Dashboard preview canvas — renders game state from shared GameController.
+    Emits no separate game signals; all interaction is delegated to GameController.
+    """
+    log_action = Signal(str)
 
-    def __init__(self, parent=None):
+    def __init__(self, game_controller: GameController, parent=None):
         super().__init__(parent)
+        self.controller = game_controller
         self.setMouseTracking(True)
         self.setMinimumSize(460, 320)
 
-        self._game_running = False
-        self._game_paused = False
-        self._game_over = False
         self._edit_mode = False
         self._test_mode = False
         self._hover_pos = QPoint(-100, -100)
         self._dragged_target = None
-        self._target_counter = 8
 
-        self.targets = []
-        self.reset_targets()
+        # Connect GameController signals to trigger repaints
+        self.controller.targets_updated.connect(self.update)
+        self.controller.state_changed.connect(lambda r, p, g: self.update())
+        self.controller.stats_updated.connect(lambda *_: self.update())
 
-    def reset_targets(self):
-        """Resets targets to initial 7 distinct targets."""
-        self.targets = [
-            TargetItem("t1", "RED", "#ff1744", 0.22, 0.28),
-            TargetItem("t2", "BLUE", "#00d2ff", 0.50, 0.22),
-            TargetItem("t3", "GREEN", "#00e676", 0.78, 0.28),
-            TargetItem("t4", "YELLOW", "#ffd600", 0.32, 0.65),
-            TargetItem("t5", "PURPLE", "#ab47bc", 0.68, 0.65),
-            TargetItem("t6", "CYAN", "#00e5ff", 0.50, 0.45),
-            TargetItem("t7", "ORANGE", "#ff9100", 0.50, 0.82),
-        ]
-        self._target_counter = 8
-        self.update()
-
-    def set_game_state(self, running: bool, paused: bool, game_over: bool = False):
-        self._game_running = running
-        self._game_paused = paused
-        self._game_over = game_over
-        self.update()
+    # ── Edit / Test mode helpers ────────────────────────────────────────────
 
     def set_edit_mode(self, enabled: bool):
         self._edit_mode = enabled
@@ -94,48 +51,20 @@ class ProjectorCanvasWidget(QWidget):
         self._edit_mode = False
         self.update()
 
-    def spawn_replacement_target(self):
-        """Spawns a new target at a non-overlapping valid position."""
-        label, color_hex = random.choice(COLOR_PRESETS)
-        t_id = f"t{self._target_counter}"
-        self._target_counter += 1
-
-        # Find non-overlapping position
-        for _ in range(50):
-            nx = round(random.uniform(0.12, 0.88), 2)
-            ny = round(random.uniform(0.18, 0.82), 2)
-
-            overlap = False
-            for existing in self.targets:
-                if not existing.active:
-                    continue
-                dist = math.hypot(nx - existing.x, ny - existing.y)
-                if dist < 0.16:
-                    overlap = True
-                    break
-
-            if not overlap:
-                break
-
-        new_target = TargetItem(t_id, label, color_hex, nx, ny)
-        self.targets.append(new_target)
+    # ── Mouse events ────────────────────────────────────────────────────────
 
     def mouseMoveEvent(self, event):
         self._hover_pos = event.position().toPoint()
+        w = max(1, self.width())
+        h = max(1, self.height())
 
         if self._dragged_target and self._edit_mode:
-            w = max(1, self.width())
-            h = max(1, self.height())
             self._dragged_target.x = max(0.08, min(0.92, self._hover_pos.x() / w))
             self._dragged_target.y = max(0.08, min(0.92, self._hover_pos.y() / h))
-            self.layout_changed.emit()
             self.update()
             return
 
-        # Check target hover states
-        w = self.width()
-        h = self.height()
-        for t in self.targets:
+        for t in self.controller.targets:
             if not t.active:
                 t.is_hovered = False
                 continue
@@ -143,7 +72,6 @@ class ProjectorCanvasWidget(QWidget):
             ty = t.y * h
             dist_sq = (self._hover_pos.x() - tx) ** 2 + (self._hover_pos.y() - ty) ** 2
             t.is_hovered = (dist_sq <= (t.radius * 1.2) ** 2)
-
         self.update()
 
     def mousePressEvent(self, event):
@@ -156,9 +84,9 @@ class ProjectorCanvasWidget(QWidget):
         norm_x = pos.x() / w
         norm_y = pos.y() / h
 
-        # If in edit mode, allow target dragging regardless of game state
+        # Edit-mode: allow drag repositioning only
         if self._edit_mode:
-            for t in self.targets:
+            for t in self.controller.targets:
                 if not t.active:
                     continue
                 tx = t.x * w
@@ -169,12 +97,12 @@ class ProjectorCanvasWidget(QWidget):
                     break
             return
 
-        # Target interaction ONLY active when game is running and NOT paused
-        if not self._game_running or self._game_paused:
+        # Game interaction — delegate to GameController
+        if not self.controller.game_running or self.controller.game_paused:
             return
 
         hit_target = None
-        for t in self.targets:
+        for t in self.controller.targets:
             if not t.active:
                 continue
             tx = t.x * w
@@ -185,18 +113,9 @@ class ProjectorCanvasWidget(QWidget):
                 break
 
         if hit_target:
-            # 1. Deactivate & remove hit target
-            hit_target.active = False
-            self.targets.remove(hit_target)
-
-            # 2. Spawn replacement target
-            self.spawn_replacement_target()
-
-            # 3. Emit target hit signal
-            self.target_hit.emit(hit_target.target_id, hit_target.label, norm_x, norm_y)
+            self.controller.handle_target_hit(hit_target.target_id, hit_target.label, norm_x, norm_y)
         else:
-            # Clicked outside any active target
-            self.missed_click.emit(norm_x, norm_y)
+            self.controller.handle_missed_click(norm_x, norm_y)
 
         self.update()
 
@@ -206,9 +125,11 @@ class ProjectorCanvasWidget(QWidget):
 
     def leaveEvent(self, event):
         self._hover_pos = QPoint(-100, -100)
-        for t in self.targets:
+        for t in self.controller.targets:
             t.is_hovered = False
         self.update()
+
+    # ── Paint ───────────────────────────────────────────────────────────────
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -220,7 +141,7 @@ class ProjectorCanvasWidget(QWidget):
         # Dark Tabletop Surface Background
         painter.fillRect(0, 0, w, h, QColor("#0a0c16"))
 
-        # Table Grid Lines (Futuristic layout)
+        # Table Grid Lines
         grid_pen = QPen(QColor("#151a2d"), 1, Qt.DashLine)
         painter.setPen(grid_pen)
         grid_size = 40
@@ -230,7 +151,9 @@ class ProjectorCanvasWidget(QWidget):
             painter.drawLine(0, y, w, y)
 
         # Table boundary glow box
-        border_color = QColor("#00e676") if (self._game_running and not self._game_paused) else QColor("#00d2ff")
+        running = self.controller.game_running
+        paused = self.controller.game_paused
+        border_color = QColor("#00e676") if (running and not paused) else QColor("#00d2ff")
         border_pen = QPen(border_color, 1.5)
         painter.setPen(border_pen)
         painter.drawRoundedRect(4, 4, w - 8, h - 8, 8, 8)
@@ -243,7 +166,7 @@ class ProjectorCanvasWidget(QWidget):
             painter.drawLine(0, 0, w, h)
             painter.drawLine(0, h, w, 0)
             painter.drawEllipse(QPoint(int(w / 2), int(h / 2)), int(min(w, h) * 0.35), int(min(w, h) * 0.35))
-            
+
             bar_w = (w - 40) / 7
             colors = ["#ff1744", "#00d2ff", "#00e676", "#ffd600", "#ab47bc", "#00e5ff", "#ff9100"]
             for i, c in enumerate(colors):
@@ -264,15 +187,15 @@ class ProjectorCanvasWidget(QWidget):
             painter.setFont(font)
             painter.drawText(banner_rect, Qt.AlignCenter, "LAYOUT EDIT MODE: Click and drag targets to reposition")
 
-        # RENDER ACTIVE TARGETS
-        for t in self.targets:
+        # RENDER ACTIVE TARGETS from shared GameController
+        for t in self.controller.targets:
             if not t.active:
                 continue
 
             tx = int(t.x * w)
             ty = int(t.y * h)
             r = t.radius
-            base_col = t.get_color()
+            base_col = QColor(t.color_hex)
 
             # Outer Radial Glow
             glow_rad = r * (1.6 if t.is_hovered else 1.3)
@@ -314,8 +237,8 @@ class ProjectorCanvasWidget(QWidget):
             painter.drawLine(cx, cy - 15, cx, cy - 5)
             painter.drawLine(cx, cy + 5, cx, cy + 15)
 
-        # OVERLAYS (Paused / Game Over / Idle)
-        if self._game_paused:
+        # OVERLAYS (Paused / Game Over)
+        if paused:
             overlay_rect = QRectF(w * 0.25, h * 0.35, w * 0.5, 60)
             painter.fillRect(overlay_rect, QColor(13, 16, 26, 220))
             painter.setPen(QPen(QColor("#ffd600"), 1.5))
@@ -324,7 +247,7 @@ class ProjectorCanvasWidget(QWidget):
             font = QFont("Segoe UI", 14, QFont.Bold)
             painter.setFont(font)
             painter.drawText(overlay_rect, Qt.AlignCenter, "⏸ GAME PAUSED")
-        elif self._game_over:
+        elif self.controller.game_over:
             overlay_rect = QRectF(w * 0.20, h * 0.30, w * 0.6, 90)
             painter.fillRect(overlay_rect, QColor(13, 16, 26, 235))
             painter.setPen(QPen(QColor("#ff1744"), 1.5))
@@ -332,21 +255,22 @@ class ProjectorCanvasWidget(QWidget):
             painter.setPen(QColor("#ff1744"))
             font = QFont("Segoe UI", 16, QFont.Bold)
             painter.setFont(font)
-            painter.drawText(QRectF(overlay_rect.x(), overlay_rect.y() + 10, overlay_rect.width(), 35), Qt.AlignCenter, "🎮 GAME OVER!")
+            painter.drawText(QRectF(overlay_rect.x(), overlay_rect.y() + 10, overlay_rect.width(), 35),
+                             Qt.AlignCenter, "🎮 GAME OVER!")
             painter.setPen(QColor("#ffffff"))
             font_sub = QFont("Segoe UI", 11)
             painter.setFont(font_sub)
-            painter.drawText(QRectF(overlay_rect.x(), overlay_rect.y() + 48, overlay_rect.width(), 30), Qt.AlignCenter, "Click START GAME or RESTART to play again")
+            painter.drawText(QRectF(overlay_rect.x(), overlay_rect.y() + 48, overlay_rect.width(), 30),
+                             Qt.AlignCenter, "Click START GAME or RESTART to play again")
 
 
 class ProjectorPreviewCard(QFrame):
     """Container Card for Projector Preview & Bottom Control Buttons."""
-    target_hit = Signal(str, str, float, float)
-    missed_click = Signal(float, float)
     log_action = Signal(str)
 
-    def __init__(self, parent=None):
+    def __init__(self, game_controller: GameController, parent=None):
         super().__init__(parent)
+        self.controller = game_controller
         self.setObjectName("DashboardCard")
 
         layout = QVBoxLayout(self)
@@ -367,9 +291,7 @@ class ProjectorPreviewCard(QFrame):
         layout.addLayout(header_layout)
 
         # Canvas Widget
-        self.canvas = ProjectorCanvasWidget()
-        self.canvas.target_hit.connect(self.target_hit.emit)
-        self.canvas.missed_click.connect(self.missed_click.emit)
+        self.canvas = ProjectorCanvasWidget(game_controller)
         layout.addWidget(self.canvas, 1)
 
         # Bottom Button Row
@@ -391,7 +313,7 @@ class ProjectorPreviewCard(QFrame):
         layout.addLayout(btn_layout)
 
     def update_game_state_badge(self, running: bool, paused: bool, game_over: bool = False):
-        self.canvas.set_game_state(running, paused, game_over)
+        """Updates the status badge text/style based on game state."""
         if paused:
             self.status_badge.setText("PAUSED")
             self.status_badge.setObjectName("BadgeDisabled")
@@ -415,12 +337,12 @@ class ProjectorPreviewCard(QFrame):
         self.log_action.emit(action_msg)
 
     def _on_test_display_clicked(self):
-        self.canvas.toggle_test_mode()
-        is_test = self.canvas._test_mode
-        self.btn_test.setObjectName("AccentButton" if is_test else "")
-        self.btn_test.setStyle(self.btn_test.style())
-        action_msg = "Projector test pattern displayed" if is_test else "Projector test pattern disabled"
-        self.log_action.emit(action_msg)
+        """
+        Emits log_action with a special marker so dashboard can intercept
+        and open the projector window. Falls back to toggling local test mode
+        when no projector window is connected.
+        """
+        self.log_action.emit("__TEST_DISPLAY_CLICKED__")
 
     def _on_choose_game_clicked(self):
         dialog = QDialog(self)

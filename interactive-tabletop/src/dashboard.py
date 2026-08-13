@@ -1,7 +1,7 @@
 # dashboard.py
 """
 Interactive Tabletop Control Dashboard (PySide6 Desktop Application).
-Modern, futuristic desktop control center built for Task 2.
+Task 3: Wired to shared GameController + DisplayManager + ProjectorWindow.
 """
 
 import sys
@@ -21,7 +21,13 @@ from PySide6.QtWidgets import (
 from dashboard_styles import MAIN_STYLESHEET
 from projector_preview import ProjectorPreviewCard
 from interaction import CursorInteraction, CameraInteraction
+from game import GameController
+from display_manager import DisplayManager
+from display_page import DisplayPage
+from projector_view import ProjectorWindow
 
+
+# ── Placeholder page for future sections ─────────────────────────────────────
 
 class PlaceholderPage(QFrame):
     """Placeholder view for non-dashboard navigation items."""
@@ -55,6 +61,8 @@ class PlaceholderPage(QFrame):
         layout.addWidget(badge)
 
 
+# ── Main Dashboard Window ─────────────────────────────────────────────────────
+
 class InteractiveTabletopDashboard(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -62,39 +70,53 @@ class InteractiveTabletopDashboard(QMainWindow):
         self.resize(1440, 900)
         self.setMinimumSize(1280, 720)
 
-        # Internal Game State
-        self.game_running = False
-        self.game_paused = False
-        self.game_over = False
-        self.score = 0
-        self.hits = 0
-        self.total_clicks = 0
-        self.time_left = 60
-        self.initial_time = 60
-        self.level = 1
-        self.selected_game = "Circle Tapper"
-        self.difficulty = "Normal"
-        self.interaction_mode = "Cursor Mode"
+        # ── Shared GameController (single source of truth) ────────────────
+        self.game_controller = GameController(self)
+        self.game_controller.stats_updated.connect(self._on_stats_updated)
+        self.game_controller.state_changed.connect(self._on_game_state_changed)
+        self.game_controller.log_requested.connect(self._add_log_entry)
 
-        # Game Timer (1 second countdown)
-        self.game_timer = QTimer(self)
-        self.game_timer.setInterval(1000)
-        self.game_timer.timeout.connect(self._on_timer_tick)
+        # ── Display Manager ───────────────────────────────────────────────
+        self.display_manager = DisplayManager(self)
 
-        # Interaction Architecture
+        # ── Projector window state ────────────────────────────────────────
+        self._projector_window: ProjectorWindow = None
+        self._selected_display = self.display_manager.get_default_projector_display()
+
+        # ── Interaction Architecture ──────────────────────────────────────
         self.cursor_controller = CursorInteraction(self)
         self.camera_controller = CameraInteraction(self)
         self.active_controller = self.cursor_controller
+        self.interaction_mode = "Cursor Mode"
 
-        # Setup GUI
+        # ── Convenience aliases for UI code ──────────────────────────────
+        # (Read-only views into GameController state — no separate state kept)
+        @property
+        def _game_running(self): return self.game_controller.game_running
+        @property
+        def _game_paused(self): return self.game_controller.game_paused
+
+        # ── Setup GUI ─────────────────────────────────────────────────────
         self.setStyleSheet(MAIN_STYLESHEET)
         self._init_ui()
 
-        # Log initial system state
+        # ── Initial log entries ───────────────────────────────────────────
         self._add_log_entry("System initialized", "SYSTEM")
         self._add_log_entry("Dashboard loaded successfully", "INFO")
         self._add_log_entry("Cursor Mode interaction active", "ACTION")
         self._add_log_entry("Circle Tapper game loaded", "GAME")
+
+        n = self.display_manager.count()
+        self._add_log_entry(f"{n} display(s) detected", "SYSTEM")
+        sec = self.display_manager.get_secondary_display()
+        if sec:
+            self._add_log_entry(f"Secondary display found: {sec.name} ({sec.resolution_str})", "SYSTEM")
+            self._update_projector_card(active=False)
+        else:
+            self._add_log_entry("No secondary display — single-monitor mode", "WARN")
+            self._update_projector_card(active=False)
+
+    # ── UI Construction ───────────────────────────────────────────────────────
 
     def _init_ui(self):
         main_central = QWidget()
@@ -121,13 +143,22 @@ class InteractiveTabletopDashboard(QMainWindow):
         # Page Stack
         self.page_stack = QStackedWidget()
 
-        # Main Dashboard Page (Index 0)
+        # Index 0 — Dashboard
         dashboard_page = self._create_dashboard_page()
         self.page_stack.addWidget(dashboard_page)
 
-        # Placeholder Pages (Indices 1-6)
-        sections = ["Display", "Games", "Settings", "Calibration", "Analytics", "System"]
-        for section in sections:
+        # Index 1 — Display (real page, not placeholder)
+        self._display_page = DisplayPage(self.display_manager, self.game_controller)
+        self._display_page.launch_projector_requested.connect(self._launch_projector)
+        self._display_page.close_projector_requested.connect(self._close_projector)
+        self._display_page.test_pattern_requested.connect(self._show_test_pattern)
+        self._display_page.toggle_fullscreen_requested.connect(self._toggle_projector_fullscreen)
+        self._display_page.display_selected.connect(self._on_display_selected)
+        self._display_page.log_requested.connect(self._add_log_entry)
+        self.page_stack.addWidget(self._display_page)
+
+        # Indices 2–6 — Placeholder pages
+        for section in ["Games", "Settings", "Calibration", "Analytics", "System"]:
             self.page_stack.addWidget(PlaceholderPage(section))
 
         content_layout.addWidget(self.page_stack, 1)
@@ -275,7 +306,13 @@ class InteractiveTabletopDashboard(QMainWindow):
 
         status_cards_layout.addWidget(self._create_card("STATUS", "All Systems Operational", "Green Indicator Active", "#00e676"))
         status_cards_layout.addWidget(self._create_card("CAMERA", "Live Feed Active", "Simulated FPS: 30", "#00d2ff"))
-        status_cards_layout.addWidget(self._create_card("PROJECTOR", "Display Active", "Simulated Res: 1280×720", "#ab47bc"))
+
+        # Projector card — stored so we can update it later
+        self._projector_card_val = None
+        self._projector_card_sub = None
+        proj_card = self._create_projector_status_card()
+        status_cards_layout.addWidget(proj_card)
+
         status_cards_layout.addWidget(self._create_card("INTERACTION", "Cursor Mode", "Mouse Control Active", "#ffd600"))
 
         page_layout.addLayout(status_cards_layout)
@@ -285,10 +322,8 @@ class InteractiveTabletopDashboard(QMainWindow):
         workspace_layout.setSpacing(14)
 
         # Left Large Area: Projector Preview Card (Stretch 3)
-        self.preview_card = ProjectorPreviewCard()
-        self.preview_card.target_hit.connect(self._on_target_hit)
-        self.preview_card.missed_click.connect(self._on_missed_click)
-        self.preview_card.log_action.connect(lambda msg: self._add_log_entry(msg, "ACTION"))
+        self.preview_card = ProjectorPreviewCard(self.game_controller)
+        self.preview_card.log_action.connect(self._on_preview_log_action)
         workspace_layout.addWidget(self.preview_card, 3)
 
         # Middle Right Area: Game Controls Card (Stretch 2)
@@ -322,6 +357,64 @@ class InteractiveTabletopDashboard(QMainWindow):
         scroll_area.setWidget(container)
         return scroll_area
 
+    # ── Projector status card (top row) ──────────────────────────────────────
+
+    def _create_projector_status_card(self) -> QFrame:
+        card = QFrame()
+        card.setObjectName("DashboardCard")
+
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(4)
+
+        top_layout = QHBoxLayout()
+        lbl_title = QLabel("PROJECTOR")
+        lbl_title.setObjectName("CardTitle")
+
+        self._proj_dot = QLabel()
+        self._proj_dot.setFixedSize(10, 10)
+        self._proj_dot.setStyleSheet("background-color: #ab47bc; border-radius: 5px;")
+
+        top_layout.addWidget(lbl_title)
+        top_layout.addStretch()
+        top_layout.addWidget(self._proj_dot)
+
+        self._projector_card_val = QLabel("Display Inactive")
+        self._projector_card_val.setObjectName("CardValue")
+
+        self._projector_card_sub = QLabel("No projector launched")
+        self._projector_card_sub.setObjectName("CardSubtext")
+
+        layout.addLayout(top_layout)
+        layout.addWidget(self._projector_card_val)
+        layout.addWidget(self._projector_card_sub)
+
+        return card
+
+    def _update_projector_card(self, active: bool):
+        """Updates the top-row PROJECTOR status card to reflect real state."""
+        if self._projector_card_val is None:
+            return
+
+        sec = self.display_manager.get_secondary_display()
+
+        if active and self._projector_window:
+            disp = self._projector_window.display_info
+            self._projector_card_val.setText("Display Active")
+            self._projector_card_sub.setText(f"Resolution: {disp.resolution_str}")
+            self._proj_dot.setStyleSheet("background-color: #00e676; border-radius: 5px;")
+        elif not sec:
+            self._projector_card_val.setText("No External Display")
+            self._projector_card_sub.setText("Testing on Primary")
+            self._proj_dot.setStyleSheet("background-color: #ff9100; border-radius: 5px;")
+        else:
+            res = sec.resolution_str if sec else "—"
+            self._projector_card_val.setText("Display Inactive")
+            self._projector_card_sub.setText(f"Resolution: {res}")
+            self._proj_dot.setStyleSheet("background-color: #ab47bc; border-radius: 5px;")
+
+    # ── Generic card builder ──────────────────────────────────────────────────
+
     def _create_card(self, title: str, main_val: str, subtext: str, color_hex: str) -> QFrame:
         card = QFrame()
         card.setObjectName("DashboardCard")
@@ -353,6 +446,8 @@ class InteractiveTabletopDashboard(QMainWindow):
         layout.addWidget(lbl_sub)
 
         return card
+
+    # ── Game Controls Card ────────────────────────────────────────────────────
 
     def _create_game_controls_card(self) -> QFrame:
         card = QFrame()
@@ -393,7 +488,7 @@ class InteractiveTabletopDashboard(QMainWindow):
         btn_minus.setFixedWidth(36)
         btn_minus.clicked.connect(self._decrease_time)
 
-        self.lbl_time_val = QLabel(f"{self.initial_time} seconds")
+        self.lbl_time_val = QLabel(f"{self.game_controller.initial_time} seconds")
         self.lbl_time_val.setAlignment(Qt.AlignCenter)
         self.lbl_time_val.setStyleSheet("font-size: 13px; font-weight: 700; color: #00d2ff;")
 
@@ -408,9 +503,11 @@ class InteractiveTabletopDashboard(QMainWindow):
 
         layout.addSpacing(6)
 
-        # INTERACTION MODE SECTION (Fix 7: Interactive Options)
+        # INTERACTION MODE SECTION
         mode_box = QFrame()
-        mode_box.setStyleSheet("background-color: #0c0f1a; border: 1px solid #1f273e; border-radius: 8px; padding: 10px;")
+        mode_box.setStyleSheet(
+            "background-color: #0c0f1a; border: 1px solid #1f273e; border-radius: 8px; padding: 10px;"
+        )
         mode_layout = QVBoxLayout(mode_box)
         mode_layout.setSpacing(8)
 
@@ -419,7 +516,7 @@ class InteractiveTabletopDashboard(QMainWindow):
         lbl_mode_header.setStyleSheet("color: #00d2ff;")
         mode_layout.addWidget(lbl_mode_header)
 
-        # Option 1: Cursor Mode (Active / Selectable)
+        # Cursor Mode
         self.btn_mode_cursor = QPushButton("●  Cursor Mode   [ACTIVE]")
         self.btn_mode_cursor.setObjectName("PrimaryButton")
         self.btn_mode_cursor.setFixedHeight(34)
@@ -433,10 +530,12 @@ class InteractiveTabletopDashboard(QMainWindow):
 
         mode_layout.addSpacing(4)
 
-        # Option 2: Camera Mode (Coming Soon / Popup warning)
+        # Camera Mode (Coming Soon)
         self.btn_mode_camera = QPushButton("○  Camera Mode   [COMING SOON]")
         self.btn_mode_camera.setFixedHeight(34)
-        self.btn_mode_camera.setStyleSheet("background-color: #171c2d; border: 1px solid #2a3450; color: #64748b; font-weight: 600;")
+        self.btn_mode_camera.setStyleSheet(
+            "background-color: #171c2d; border: 1px solid #2a3450; color: #64748b; font-weight: 600;"
+        )
         self.btn_mode_camera.setToolTip("Camera hand/finger tracking (Stage 3 feature)")
         self.btn_mode_camera.clicked.connect(self._select_camera_mode_attempt)
         mode_layout.addWidget(self.btn_mode_camera)
@@ -466,6 +565,8 @@ class InteractiveTabletopDashboard(QMainWindow):
             "Camera Mode is not available yet.\n\nCamera tracking will be added in a future development stage.\nCursor Mode remains active."
         )
 
+    # ── Live Statistics Card ──────────────────────────────────────────────────
+
     def _create_live_stats_card(self) -> QFrame:
         card = QFrame()
         card.setObjectName("DashboardCard")
@@ -478,21 +579,19 @@ class InteractiveTabletopDashboard(QMainWindow):
         title.setObjectName("CardTitle")
         layout.addWidget(title)
 
-        # Stats Displays
         self.lbl_score = self._create_stat_row(layout, "Score", "0", "#00d2ff")
         self.lbl_level = self._create_stat_row(layout, "Level", "1", "#ffffff")
-        self.lbl_time_left = self._create_stat_row(layout, "Time Left", f"{self.time_left}s", "#ffd600")
+        self.lbl_time_left = self._create_stat_row(layout, "Time Left", f"{self.game_controller.initial_time}s", "#ffd600")
         self.lbl_hits = self._create_stat_row(layout, "Hits", "0", "#00e676")
         self.lbl_accuracy = self._create_stat_row(layout, "Accuracy", "0%", "#ab47bc")
 
         layout.addSpacing(8)
 
-        # Quick Actions Title
+        # Quick Actions
         lbl_actions = QLabel("QUICK ACTIONS")
         lbl_actions.setObjectName("CardTitle")
         layout.addWidget(lbl_actions)
 
-        # Quick Action Buttons
         btn_grid = QGridLayout()
         btn_grid.setSpacing(8)
 
@@ -532,6 +631,8 @@ class InteractiveTabletopDashboard(QMainWindow):
         parent_layout.addLayout(row)
         return lbl_val
 
+    # ── Activity Log Card ─────────────────────────────────────────────────────
+
     def _create_activity_log_card(self) -> QFrame:
         card = QFrame()
         card.setObjectName("DashboardCard")
@@ -559,6 +660,8 @@ class InteractiveTabletopDashboard(QMainWindow):
 
         return card
 
+    # ── System Info Card ──────────────────────────────────────────────────────
+
     def _create_system_info_card(self) -> QFrame:
         card = QFrame()
         card.setObjectName("DashboardCard")
@@ -571,7 +674,6 @@ class InteractiveTabletopDashboard(QMainWindow):
         title.setObjectName("CardTitle")
         layout.addWidget(title)
 
-        # Detect System Information
         py_ver = sys.version.split()[0]
         os_platform = platform.system() + " " + platform.release()
         processor = platform.processor() or "x86_64 Compatible"
@@ -586,12 +688,15 @@ class InteractiveTabletopDashboard(QMainWindow):
         except ImportError:
             mem_gb = "16.0 GB (Detected)"
 
+        n_displays = self.display_manager.count()
+
         self._add_info_row(layout, "App Version", "1.0.0 POC")
         self._add_info_row(layout, "Python Version", py_ver)
         self._add_info_row(layout, "Platform", os_platform)
         self._add_info_row(layout, "Processor", processor)
         self._add_info_row(layout, "Memory", mem_gb)
         self._add_info_row(layout, "OpenCV Version", cv_ver)
+        self._add_info_row(layout, "Displays Detected", str(n_displays))
 
         layout.addStretch()
         return card
@@ -607,6 +712,8 @@ class InteractiveTabletopDashboard(QMainWindow):
         row.addStretch()
         row.addWidget(lbl_val)
         layout.addLayout(row)
+
+    # ── Keyboard Shortcuts Card ───────────────────────────────────────────────
 
     def _create_keyboard_shortcuts_card(self) -> QFrame:
         card = QFrame()
@@ -645,6 +752,8 @@ class InteractiveTabletopDashboard(QMainWindow):
         layout.addStretch()
         return card
 
+    # ── Status Bar ────────────────────────────────────────────────────────────
+
     def _create_status_bar(self) -> QWidget:
         bar = QWidget()
         bar.setObjectName("StatusBarWidget")
@@ -675,7 +784,161 @@ class InteractiveTabletopDashboard(QMainWindow):
 
         return bar
 
-    # GAME STATE LOGIC & EVENT HANDLERS
+    # ── GameController Signal Handlers ────────────────────────────────────────
+
+    @Slot(int, int, int, int, float, int)
+    def _on_stats_updated(self, score: int, hits: int, attempts: int, level: int, accuracy_pct: float, time_left: int):
+        self.lbl_score.setText(str(score))
+        self.lbl_level.setText(str(level))
+        self.lbl_time_left.setText(f"{time_left}s")
+        self.lbl_hits.setText(str(hits))
+        self.lbl_accuracy.setText(f"{round(accuracy_pct)}%")
+
+    @Slot(bool, bool, bool)
+    def _on_game_state_changed(self, running: bool, paused: bool, game_over: bool):
+        self.preview_card.update_game_state_badge(running, paused, game_over)
+
+        if paused:
+            self.btn_pause.setText("▶ Resume")
+            self.lbl_status_msg.setText("Interactive Tabletop System  •  Game Paused")
+        elif running:
+            self.btn_top_start.setText("⏹  Stop Game")
+            self.btn_top_start.setObjectName("DangerButton")
+            self.btn_top_start.setStyle(self.btn_top_start.style())
+            self.btn_pause.setText("⏸ Pause")
+            self.lbl_status_msg.setText(f"Interactive Tabletop System  •  Game Active ({self.game_controller.selected_game})")
+        else:
+            self.btn_top_start.setText("▶  Start Game")
+            self.btn_top_start.setObjectName("PrimaryButton")
+            self.btn_top_start.setStyle(self.btn_top_start.style())
+            self.btn_pause.setText("⏸ Pause")
+            if game_over:
+                self.lbl_status_msg.setText("Interactive Tabletop System  •  Game Over")
+            else:
+                self.lbl_status_msg.setText("Interactive Tabletop System  •  Ready")
+
+    @Slot(str)
+    def _on_preview_log_action(self, msg: str):
+        """Handle log_action signals from the preview card."""
+        if msg == "__TEST_DISPLAY_CLICKED__":
+            # Test Display button in dashboard preview → launch projector + test pattern
+            self._launch_projector_with_test()
+        else:
+            self._add_log_entry(msg, "ACTION")
+
+    # ── Projector Lifecycle ───────────────────────────────────────────────────
+
+    def _on_display_selected(self, display_info):
+        self._selected_display = display_info
+
+    def _launch_projector(self, display_info=None):
+        """Launch the projector window on the given (or previously selected) display."""
+        if display_info is None:
+            display_info = self._selected_display or self.display_manager.get_default_projector_display()
+
+        if self._projector_window is not None:
+            # Already open — bring to front
+            self._projector_window.raise_()
+            self._projector_window.activateWindow()
+            self._add_log_entry("Projector window already open — brought to front", "INFO")
+            return
+
+        if display_info is None:
+            QMessageBox.warning(self, "No Display", "No display available for projector output.")
+            return
+
+        self._projector_window = ProjectorWindow(self.game_controller, display_info, parent=None)
+        self._projector_window.closed.connect(self._on_projector_closed)
+        self._projector_window.show()
+
+        self._add_log_entry(
+            f"Projector window launched on {display_info.friendly_name} ({display_info.resolution_str})",
+            "SYSTEM"
+        )
+        self._update_projector_card(active=True)
+        self._display_page.set_projector_active(True)
+
+    def _launch_projector_with_test(self):
+        """Launch projector (if needed) then switch to test pattern."""
+        if self._projector_window is None:
+            self._launch_projector()
+        if self._projector_window:
+            self._projector_window.set_test_mode(True)
+            self._add_log_entry("Projector test pattern started", "SYSTEM")
+
+    def _close_projector(self):
+        if self._projector_window:
+            self._projector_window.close()
+        else:
+            self._add_log_entry("No projector window to close", "INFO")
+
+    def _show_test_pattern(self):
+        if self._projector_window:
+            self._projector_window.set_test_mode(True)
+            self._add_log_entry("Projector test pattern displayed", "SYSTEM")
+        else:
+            self._add_log_entry("Projector not launched — use Launch Projector first", "WARN")
+
+    def _toggle_projector_fullscreen(self):
+        if self._projector_window:
+            self._projector_window.toggle_fullscreen()
+            self._add_log_entry("Projector fullscreen toggled", "SYSTEM")
+        else:
+            self._add_log_entry("Projector not launched", "WARN")
+
+    def _on_projector_closed(self):
+        self._projector_window = None
+        self._update_projector_card(active=False)
+        self._display_page.set_projector_active(False)
+        self._add_log_entry("Projector window closed", "SYSTEM")
+
+    # ── Game Action Handlers ──────────────────────────────────────────────────
+
+    def _toggle_game_start(self):
+        if not self.game_controller.game_running:
+            self._start_game()
+        else:
+            self._stop_game()
+
+    def _start_game(self):
+        self.game_controller.start_game()
+
+    def _stop_game(self, is_time_ended: bool = False):
+        self.game_controller.stop_game(is_time_ended=is_time_ended)
+
+    def _toggle_pause_game(self):
+        self.game_controller.toggle_pause_game()
+
+    def _restart_game(self):
+        self.game_controller.restart_game()
+
+    def _reset_score(self):
+        self.game_controller.reset_score()
+
+    def _increase_time(self):
+        if not self.game_controller.game_running:
+            self.game_controller.initial_time += 15
+            self.game_controller.time_left = self.game_controller.initial_time
+            self.lbl_time_val.setText(f"{self.game_controller.initial_time} seconds")
+            self.lbl_time_left.setText(f"{self.game_controller.time_left}s")
+
+    def _decrease_time(self):
+        if not self.game_controller.game_running and self.game_controller.initial_time > 15:
+            self.game_controller.initial_time -= 15
+            self.game_controller.time_left = self.game_controller.initial_time
+            self.lbl_time_val.setText(f"{self.game_controller.initial_time} seconds")
+            self.lbl_time_left.setText(f"{self.game_controller.time_left}s")
+
+    def _on_game_changed(self, game_name: str):
+        self.game_controller.selected_game = game_name
+        self._add_log_entry(f"Selected game preset: {game_name}", "GAME")
+
+    def _on_difficulty_changed(self, diff: str):
+        self.game_controller.difficulty = diff
+        self._add_log_entry(f"Difficulty set to {diff}", "GAME")
+
+    # ── Activity Log ──────────────────────────────────────────────────────────
+
     def _add_log_entry(self, message: str, category: str = "INFO"):
         now_str = datetime.datetime.now().strftime("%H:%M:%S")
         color_map = {
@@ -694,159 +957,8 @@ class InteractiveTabletopDashboard(QMainWindow):
         self.log_list.addItem(item)
         self.log_list.scrollToBottom()
 
-    def _update_stats_display(self):
-        self.lbl_score.setText(str(self.score))
-        self.lbl_level.setText(str(self.level))
-        self.lbl_time_left.setText(f"{self.time_left}s")
-        self.lbl_hits.setText(str(self.hits))
+    # ── Keyboard Shortcuts ────────────────────────────────────────────────────
 
-        if self.total_clicks == 0:
-            accuracy_pct = 0.0
-        else:
-            accuracy_pct = (self.hits / self.total_clicks) * 100.0
-
-        self.lbl_accuracy.setText(f"{round(accuracy_pct)}%")
-
-    def _toggle_game_start(self):
-        if not self.game_running:
-            self._start_game()
-        else:
-            self._stop_game()
-
-    def _start_game(self):
-        self.game_running = True
-        self.game_paused = False
-        self.game_over = False
-        self.time_left = self.initial_time
-        self.game_timer.start()
-
-        self.preview_card.update_game_state_badge(True, False, False)
-
-        self.btn_top_start.setText("⏹  Stop Game")
-        self.btn_top_start.setObjectName("DangerButton")
-        self.btn_top_start.setStyle(self.btn_top_start.style())
-
-        self.btn_pause.setText("⏸ Pause")
-        self.lbl_status_msg.setText(f"Interactive Tabletop System  •  Game Active ({self.selected_game})")
-        self._add_log_entry(f"Game started ({self.selected_game}, {self.difficulty} difficulty, {self.initial_time}s)", "GAME")
-        self._update_stats_display()
-
-    def _stop_game(self, is_time_ended: bool = False):
-        self.game_running = False
-        self.game_paused = False
-        self.game_over = is_time_ended
-        self.game_timer.stop()
-
-        self.preview_card.update_game_state_badge(False, False, game_over=is_time_ended)
-
-        self.btn_top_start.setText("▶  Start Game")
-        self.btn_top_start.setObjectName("PrimaryButton")
-        self.btn_top_start.setStyle(self.btn_top_start.style())
-
-        self.btn_pause.setText("⏸ Pause")
-        if is_time_ended:
-            self.lbl_status_msg.setText("Interactive Tabletop System  •  Game Over")
-        else:
-            self.lbl_status_msg.setText("Interactive Tabletop System  •  Ready")
-            self._add_log_entry("Game stopped", "GAME")
-        self._update_stats_display()
-
-    def _toggle_pause_game(self):
-        if not self.game_running:
-            return
-
-        self.game_paused = not self.game_paused
-        self.preview_card.update_game_state_badge(True, self.game_paused, False)
-
-        if self.game_paused:
-            self.game_timer.stop()
-            self.btn_pause.setText("▶ Resume")
-            self.lbl_status_msg.setText("Interactive Tabletop System  •  Game Paused")
-            self._add_log_entry("Game paused", "GAME")
-        else:
-            self.game_timer.start()
-            self.btn_pause.setText("⏸ Pause")
-            self.lbl_status_msg.setText("Interactive Tabletop System  •  Game Active")
-            self._add_log_entry("Game resumed", "GAME")
-
-    def _restart_game(self):
-        self._add_log_entry("Game restarted", "GAME")
-        self.score = 0
-        self.hits = 0
-        self.total_clicks = 0
-        self.level = 1
-        self.preview_card.canvas.reset_targets()
-        self._update_stats_display()
-        self._start_game()
-
-    def _reset_score(self):
-        self.score = 0
-        self.hits = 0
-        self.total_clicks = 0
-        self.level = 1
-        self._update_stats_display()
-        self._add_log_entry("Score reset", "ACTION")
-
-    def _increase_time(self):
-        if not self.game_running:
-            self.initial_time += 15
-            self.time_left = self.initial_time
-            self.lbl_time_val.setText(f"{self.initial_time} seconds")
-            self._update_stats_display()
-
-    def _decrease_time(self):
-        if not self.game_running and self.initial_time > 15:
-            self.initial_time -= 15
-            self.time_left = self.initial_time
-            self.lbl_time_val.setText(f"{self.initial_time} seconds")
-            self._update_stats_display()
-
-    def _on_game_changed(self, game_name: str):
-        self.selected_game = game_name
-        self._add_log_entry(f"Selected game preset: {game_name}", "GAME")
-
-    def _on_difficulty_changed(self, diff: str):
-        self.difficulty = diff
-        self._add_log_entry(f"Difficulty set to {diff}", "GAME")
-
-    def _on_timer_tick(self):
-        if self.game_running and not self.game_paused:
-            if self.time_left > 1:
-                self.time_left -= 1
-                self._update_stats_display()
-            else:
-                self.time_left = 0
-                self._update_stats_display()
-                self._add_log_entry(f"Game time ended! Final Score: {self.score}, Hits: {self.hits}", "GAME")
-                self._stop_game(is_time_ended=True)
-
-    @Slot(str, str, float, float)
-    def _on_target_hit(self, target_id: str, label: str, norm_x: float, norm_y: float):
-        if not self.game_running or self.game_paused:
-            return
-
-        self.score += 10
-        self.hits += 1
-        self.total_clicks += 1
-
-        # Check level up every 50 points
-        new_level = 1 + (self.score // 50)
-        if new_level != self.level:
-            self.level = new_level
-            self._add_log_entry(f"LEVEL UP! Advanced to Level {self.level}", "GAME")
-
-        self.active_controller.handle_mouse_click(int(norm_x * 1000), int(norm_y * 1000), target_id)
-        self._add_log_entry(f"Target [{label}] hit (+10 pts) at ({norm_x:.2f}, {norm_y:.2f})", "ACTION")
-        self._update_stats_display()
-
-    @Slot(float, float)
-    def _on_missed_click(self, norm_x: float, norm_y: float):
-        if self.game_running and not self.game_paused:
-            self.total_clicks += 1
-            self._add_log_entry(f"Missed click at ({norm_x:.2f}, {norm_y:.2f})", "ACTION")
-            self._update_stats_display()
-
-    # KEYBOARD SHORTCUTS HANDLER
     def keyPressEvent(self, event):
         key = event.key()
         if key == Qt.Key_Space:
@@ -866,3 +978,9 @@ class InteractiveTabletopDashboard(QMainWindow):
             self.close()
         else:
             super().keyPressEvent(event)
+
+    def closeEvent(self, event):
+        """Ensure projector window is also closed when dashboard closes."""
+        if self._projector_window:
+            self._projector_window.close()
+        super().closeEvent(event)

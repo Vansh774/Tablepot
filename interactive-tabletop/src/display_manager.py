@@ -23,9 +23,23 @@ class DisplayInfo:
         self.is_primary = (screen == QGuiApplication.primaryScreen())
         self.status = "Connected"
 
+    @property
+    def friendly_name(self) -> str:
+        """Human-readable display name for UI labels."""
+        if self.is_primary:
+            return "Laptop / Primary Display"
+        return "Projector / External Display"
+
+    @property
+    def role_str(self) -> str:
+        return "Primary" if self.is_primary else "Secondary"
+
+    @property
+    def position_str(self) -> str:
+        return f"({self.x}, {self.y})"
+
     def get_display_label(self) -> str:
-        role = "Primary Laptop Display" if self.is_primary else "Secondary External / Projector"
-        return f"Display {self.index + 1}: {self.name} ({self.resolution_str}) - {role}"
+        return f"Display {self.index + 1}: {self.name} ({self.resolution_str}) — {self.friendly_name}"
 
 
 class DisplayManager(QObject):
@@ -57,8 +71,15 @@ class DisplayManager(QObject):
                 return d
         return None
 
-    def get_default_projector_display(self) -> DisplayInfo:
+    def has_secondary_display(self) -> bool:
+        return self.get_secondary_display() is not None
+
+    def get_default_projector_display(self) -> Optional["DisplayInfo"]:
+        """Returns the secondary display if available, otherwise primary."""
         sec = self.get_secondary_display()
         if sec:
             return sec
         return self.get_primary_display()
+
+    def count(self) -> int:
+        return len(self._displays)

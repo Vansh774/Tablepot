@@ -37,3 +37,7 @@ wheels/
 # OS generated files
 .DS_Store
 Thumbs.db
+
+# Sensitive local configurations
+config/camera.json
+

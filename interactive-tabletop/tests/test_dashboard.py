@@ -40,11 +40,11 @@ class TestInteractiveTabletopDashboard(unittest.TestCase):
         self.assertEqual(initial_target_count, 7)
 
         target_to_click = canvas.targets[0]
-        tx = target_to_click.x * canvas.width()
-        ty = target_to_click.y * canvas.height()
+        tx = (target_to_click.x / 1280.0) * canvas.width()
+        ty = (target_to_click.y / 720.0) * canvas.height()
 
         # Simulate Mouse Press on target
-        event = QMouseEvent(QEvent.MouseButtonPress, QPointF(tx, ty), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
+        event = QMouseEvent(QEvent.MouseButtonPress, QPointF(tx, ty), QPointF(tx, ty), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
         canvas.mousePressEvent(event)
 
         self.assertEqual(w.score, 10)
@@ -61,11 +61,11 @@ class TestInteractiveTabletopDashboard(unittest.TestCase):
         canvas = w.preview_card.canvas
 
         target_to_click = canvas.targets[0]
-        tx = target_to_click.x * canvas.width()
-        ty = target_to_click.y * canvas.height()
+        tx = (target_to_click.x / 1280.0) * canvas.width()
+        ty = (target_to_click.y / 720.0) * canvas.height()
 
         # 1 Hit via Mouse Press
-        event_hit = QMouseEvent(QEvent.MouseButtonPress, QPointF(tx, ty), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
+        event_hit = QMouseEvent(QEvent.MouseButtonPress, QPointF(tx, ty), QPointF(tx, ty), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
         canvas.mousePressEvent(event_hit)
 
         self.assertEqual(w.hits, 1)
@@ -73,7 +73,7 @@ class TestInteractiveTabletopDashboard(unittest.TestCase):
         self.assertEqual(w.lbl_accuracy.text(), "100%")
 
         # 1 Miss via Mouse Press on empty space (0, 0)
-        event_miss = QMouseEvent(QEvent.MouseButtonPress, QPointF(0, 0), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
+        event_miss = QMouseEvent(QEvent.MouseButtonPress, QPointF(0, 0), QPointF(0, 0), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
         canvas.mousePressEvent(event_miss)
 
         self.assertEqual(w.hits, 1)
@@ -88,10 +88,10 @@ class TestInteractiveTabletopDashboard(unittest.TestCase):
 
         canvas = w.preview_card.canvas
         target_to_click = canvas.targets[0]
-        tx = target_to_click.x * canvas.width()
-        ty = target_to_click.y * canvas.height()
+        tx = (target_to_click.x / 1280.0) * canvas.width()
+        ty = (target_to_click.y / 720.0) * canvas.height()
 
-        event = QMouseEvent(QEvent.MouseButtonPress, QPointF(tx, ty), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
+        event = QMouseEvent(QEvent.MouseButtonPress, QPointF(tx, ty), QPointF(tx, ty), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
         canvas.mousePressEvent(event)
 
         self.assertEqual(w.score, 0)
@@ -103,10 +103,10 @@ class TestInteractiveTabletopDashboard(unittest.TestCase):
 
         canvas = w.preview_card.canvas
         target_to_click = canvas.targets[0]
-        tx = target_to_click.x * canvas.width()
-        ty = target_to_click.y * canvas.height()
+        tx = (target_to_click.x / 1280.0) * canvas.width()
+        ty = (target_to_click.y / 720.0) * canvas.height()
 
-        event = QMouseEvent(QEvent.MouseButtonPress, QPointF(tx, ty), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
+        event = QMouseEvent(QEvent.MouseButtonPress, QPointF(tx, ty), QPointF(tx, ty), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
         canvas.mousePressEvent(event)
         self.assertEqual(w.score, 10)
 

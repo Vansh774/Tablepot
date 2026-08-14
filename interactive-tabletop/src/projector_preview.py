@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
 )
 
 from game import GameController
+from game_state import LOGICAL_WIDTH, LOGICAL_HEIGHT
 
 
 class ProjectorCanvasWidget(QWidget):
@@ -39,6 +40,10 @@ class ProjectorCanvasWidget(QWidget):
         self.controller.state_changed.connect(lambda r, p, g: self.update())
         self.controller.stats_updated.connect(lambda *_: self.update())
 
+    @property
+    def targets(self):
+        return self.controller.targets
+
     # ── Edit / Test mode helpers ────────────────────────────────────────────
 
     def set_edit_mode(self, enabled: bool):
@@ -57,21 +62,17 @@ class ProjectorCanvasWidget(QWidget):
         self._hover_pos = event.position().toPoint()
         w = max(1, self.width())
         h = max(1, self.height())
+        lx = (self._hover_pos.x() / w) * LOGICAL_WIDTH
+        ly = (self._hover_pos.y() / h) * LOGICAL_HEIGHT
 
         if self._dragged_target and self._edit_mode:
-            self._dragged_target.x = max(0.08, min(0.92, self._hover_pos.x() / w))
-            self._dragged_target.y = max(0.08, min(0.92, self._hover_pos.y() / h))
+            self._dragged_target.x = max(80.0, min(LOGICAL_WIDTH - 80.0, lx))
+            self._dragged_target.y = max(60.0, min(LOGICAL_HEIGHT - 60.0, ly))
+            self.controller.targets_updated.emit()
             self.update()
             return
 
-        for t in self.controller.targets:
-            if not t.active:
-                t.is_hovered = False
-                continue
-            tx = t.x * w
-            ty = t.y * h
-            dist_sq = (self._hover_pos.x() - tx) ** 2 + (self._hover_pos.y() - ty) ** 2
-            t.is_hovered = (dist_sq <= (t.radius * 1.2) ** 2)
+        self.controller.check_hover(lx, ly)
         self.update()
 
     def mousePressEvent(self, event):
@@ -81,42 +82,21 @@ class ProjectorCanvasWidget(QWidget):
         pos = event.position().toPoint()
         w = max(1, self.width())
         h = max(1, self.height())
-        norm_x = pos.x() / w
-        norm_y = pos.y() / h
+        lx = (pos.x() / w) * LOGICAL_WIDTH
+        ly = (pos.y() / h) * LOGICAL_HEIGHT
 
         # Edit-mode: allow drag repositioning only
         if self._edit_mode:
-            for t in self.controller.targets:
+            for t in reversed(self.controller.targets):
                 if not t.active:
                     continue
-                tx = t.x * w
-                ty = t.y * h
-                dist_sq = (pos.x() - tx) ** 2 + (pos.y() - ty) ** 2
-                if dist_sq <= t.radius ** 2:
+                if t.contains(lx, ly):
                     self._dragged_target = t
                     break
             return
 
-        # Game interaction — delegate to GameController
-        if not self.controller.game_running or self.controller.game_paused:
-            return
-
-        hit_target = None
-        for t in self.controller.targets:
-            if not t.active:
-                continue
-            tx = t.x * w
-            ty = t.y * h
-            dist_sq = (pos.x() - tx) ** 2 + (pos.y() - ty) ** 2
-            if dist_sq <= t.radius ** 2:
-                hit_target = t
-                break
-
-        if hit_target:
-            self.controller.handle_target_hit(hit_target.target_id, hit_target.label, norm_x, norm_y)
-        else:
-            self.controller.handle_missed_click(norm_x, norm_y)
-
+        # Game interaction — delegated entirely to GameController
+        self.controller.process_interaction(lx, ly)
         self.update()
 
     def mouseReleaseEvent(self, event):
@@ -125,8 +105,7 @@ class ProjectorCanvasWidget(QWidget):
 
     def leaveEvent(self, event):
         self._hover_pos = QPoint(-100, -100)
-        for t in self.controller.targets:
-            t.is_hovered = False
+        self.controller.check_hover(-999, -999)
         self.update()
 
     # ── Paint ───────────────────────────────────────────────────────────────
@@ -188,13 +167,17 @@ class ProjectorCanvasWidget(QWidget):
             painter.drawText(banner_rect, Qt.AlignCenter, "LAYOUT EDIT MODE: Click and drag targets to reposition")
 
         # RENDER ACTIVE TARGETS from shared GameController
+        scale_x = w / LOGICAL_WIDTH
+        scale_y = h / LOGICAL_HEIGHT
+        scale_r = (scale_x + scale_y) / 2.0
+
         for t in self.controller.targets:
             if not t.active:
                 continue
 
-            tx = int(t.x * w)
-            ty = int(t.y * h)
-            r = t.radius
+            tx = int(t.x * scale_x)
+            ty = int(t.y * scale_y)
+            r = max(10.0, t.radius * scale_r)
             base_col = QColor(t.color_hex)
 
             # Outer Radial Glow
@@ -222,7 +205,7 @@ class ProjectorCanvasWidget(QWidget):
             painter.setPen(QColor("#ffffff"))
             font = QFont("Segoe UI", 8, QFont.Bold)
             painter.setFont(font)
-            painter.drawText(QRectF(tx - r - 4, ty + r + 2, (r + 4) * 2, 16), Qt.AlignCenter, t.label)
+            painter.drawText(QRectF(tx - r - 6, ty + r + 2, (r + 6) * 2, 16), Qt.AlignCenter, t.label)
 
         # CURSOR HOVER CROSSHAIR INDICATOR
         if 0 <= self._hover_pos.x() <= w and 0 <= self._hover_pos.y() <= h:

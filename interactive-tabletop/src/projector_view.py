@@ -6,11 +6,12 @@ Uses the shared GameController as the single source of truth for all game state.
 """
 
 import math
-from PySide6.QtCore import Qt, QPoint, QRectF, Signal
+from PySide6.QtCore import Qt, QPoint, QRectF, Signal, Slot
 from PySide6.QtGui import QPainter, QColor, QPen, QBrush, QRadialGradient, QFont
 from PySide6.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QPushButton, QLabel
 
 from game import GameController
+from game_state import LOGICAL_WIDTH, LOGICAL_HEIGHT
 from display_manager import DisplayInfo
 
 
@@ -28,13 +29,8 @@ class ProjectorCanvas(QWidget):
         self.controller = game_controller
         self.setMouseTracking(True)
         self._hover_pos = QPoint(-100, -100)
-        self.test_mode = False
+        self._test_mode = False
         self.display_info: DisplayInfo = None
-
-        # Repaint whenever game state changes
-        self.controller.targets_updated.connect(self.update)
-        self.controller.state_changed.connect(lambda r, p, g: self.update())
-        self.controller.stats_updated.connect(lambda *_: self.update())
 
         # START GAME button — visible during test pattern mode
         self.btn_start = QPushButton("▶  START GAME", self)
@@ -56,9 +52,52 @@ class ProjectorCanvas(QWidget):
         self.btn_start.clicked.connect(self._on_start_clicked)
         self.btn_start.hide()
 
+        # Repaint whenever game state changes
+        self.controller.targets_updated.connect(self._safe_update)
+        self.controller.state_changed.connect(self._safe_update)
+        self.controller.stats_updated.connect(self._safe_update)
+
+    @Slot()
+    def _safe_update(self, *args):
+        try:
+            self.update()
+        except RuntimeError:
+            pass
+
+    def cleanup(self):
+        try:
+            self.controller.targets_updated.disconnect(self._safe_update)
+        except Exception:
+            pass
+        try:
+            self.controller.state_changed.disconnect(self._safe_update)
+        except Exception:
+            pass
+        try:
+            self.controller.stats_updated.disconnect(self._safe_update)
+        except Exception:
+            pass
+
+    @property
+    def test_mode(self) -> bool:
+        return self._test_mode
+
+    @test_mode.setter
+    def test_mode(self, enabled: bool):
+        self._test_mode = enabled
+        if hasattr(self, 'btn_start'):
+            if self._test_mode:
+                self.btn_start.show()
+            else:
+                self.btn_start.hide()
+        self.update()
+
+    @property
+    def targets(self):
+        return self.controller.targets
+
     def _on_start_clicked(self):
         self.test_mode = False
-        self.btn_start.hide()
         if not self.controller.game_running:
             self.controller.start_game()
             self.controller.log_requested.emit("Projector game started", "GAME")
@@ -76,14 +115,9 @@ class ProjectorCanvas(QWidget):
         self._hover_pos = event.position().toPoint()
         w = max(1, self.width())
         h = max(1, self.height())
-        for t in self.controller.targets:
-            if not t.active:
-                t.is_hovered = False
-                continue
-            tx = t.x * w
-            ty = t.y * h
-            dist_sq = (self._hover_pos.x() - tx) ** 2 + (self._hover_pos.y() - ty) ** 2
-            t.is_hovered = (dist_sq <= (t.radius * 1.3) ** 2)
+        lx = (self._hover_pos.x() / w) * LOGICAL_WIDTH
+        ly = (self._hover_pos.y() / h) * LOGICAL_HEIGHT
+        self.controller.check_hover(lx, ly)
         self.update()
 
     def mousePressEvent(self, event):
@@ -91,37 +125,20 @@ class ProjectorCanvas(QWidget):
             return
         if self.test_mode:
             return
-        if not self.controller.game_running or self.controller.game_paused:
-            return
 
         pos = event.position().toPoint()
         w = max(1, self.width())
         h = max(1, self.height())
-        norm_x = pos.x() / w
-        norm_y = pos.y() / h
+        lx = (pos.x() / w) * LOGICAL_WIDTH
+        ly = (pos.y() / h) * LOGICAL_HEIGHT
 
-        hit_target = None
-        for t in self.controller.targets:
-            if not t.active:
-                continue
-            tx = t.x * w
-            ty = t.y * h
-            dist_sq = (pos.x() - tx) ** 2 + (pos.y() - ty) ** 2
-            if dist_sq <= (t.radius * 1.2) ** 2:
-                hit_target = t
-                break
-
-        if hit_target:
-            self.controller.handle_target_hit(hit_target.target_id, hit_target.label, norm_x, norm_y)
-        else:
-            self.controller.handle_missed_click(norm_x, norm_y)
-
+        # Game interaction — delegated entirely to GameController
+        self.controller.process_interaction(lx, ly)
         self.update()
 
     def leaveEvent(self, event):
         self._hover_pos = QPoint(-100, -100)
-        for t in self.controller.targets:
-            t.is_hovered = False
+        self.controller.check_hover(-999, -999)
         self.update()
 
     # ── Painting ──────────────────────────────────────────────────────────────
@@ -153,20 +170,21 @@ class ProjectorCanvas(QWidget):
         painter.drawRoundedRect(6, 6, w - 12, h - 12, 10, 10)
 
         # ── TEST PATTERN ──────────────────────────────────────────────────────
-        if self.test_mode:
-            self.btn_start.show()
+        if self._test_mode:
             self._paint_test_pattern(painter, w, h)
             return
 
-        self.btn_start.hide()
-
         # ── TARGETS ──────────────────────────────────────────────────────────
+        scale_x = w / LOGICAL_WIDTH
+        scale_y = h / LOGICAL_HEIGHT
+        scale_r = (scale_x + scale_y) / 2.0
+
         for t in self.controller.targets:
             if not t.active:
                 continue
-            tx = int(t.x * w)
-            ty = int(t.y * h)
-            r = t.radius * 1.4  # slightly larger for projected surface
+            tx = int(t.x * scale_x)
+            ty = int(t.y * scale_y)
+            r = max(14.0, t.radius * 1.35 * scale_r)
             base_col = QColor(t.color_hex)
 
             # Outer glow
@@ -323,9 +341,7 @@ class ProjectorWindow(QMainWindow):
     def _place_on_display(self, display_info: DisplayInfo):
         """Moves the window onto the target screen and makes it fullscreen."""
         geom = display_info.screen.geometry()
-        # Set geometry first so the window is on the correct screen
         self.setGeometry(geom)
-        # Assign to the correct screen handle if available
         handle = self.windowHandle()
         if handle:
             handle.setScreen(display_info.screen)
@@ -342,6 +358,8 @@ class ProjectorWindow(QMainWindow):
             self.showFullScreen()
 
     def closeEvent(self, event):
+        if hasattr(self, 'canvas') and self.canvas:
+            self.canvas.cleanup()
         self.closed.emit()
         super().closeEvent(event)
 

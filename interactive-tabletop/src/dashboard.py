@@ -24,6 +24,9 @@ from interaction import CursorInteraction, CameraInteraction
 from game import GameController
 from display_manager import DisplayManager
 from display_page import DisplayPage
+from camera import CameraManager, mask_rtsp_url
+from camera_page import CameraPage
+from hand_tracker import HandTracker
 from projector_view import ProjectorWindow
 
 
@@ -79,26 +82,40 @@ class InteractiveTabletopDashboard(QMainWindow):
         # ── Display Manager ───────────────────────────────────────────────
         self.display_manager = DisplayManager(self)
 
+        # ── RTSP Camera Manager ───────────────────────────────────────────
+        self.camera_manager = CameraManager(self)
+        self.camera_manager.status_changed.connect(self._on_camera_status_changed)
+        self.camera_manager.fps_updated.connect(self._on_camera_fps_updated)
+        self.camera_manager.log_requested.connect(self._add_log_entry)
+
+        # ── Hand Tracker (MediaPipe) ──────────────────────────────────────
+        self.hand_tracker = HandTracker(self.camera_manager, self)
+
         # ── Projector window state ────────────────────────────────────────
         self._projector_window: ProjectorWindow = None
         self._selected_display = self.display_manager.get_default_projector_display()
 
         # ── Interaction Architecture ──────────────────────────────────────
-        self.cursor_controller = CursorInteraction(self)
-        self.camera_controller = CameraInteraction(self)
+        self.cursor_controller = CursorInteraction(self.game_controller, self)
+        self.camera_controller = CameraInteraction(self.game_controller, self)
         self.active_controller = self.cursor_controller
         self.interaction_mode = "Cursor Mode"
 
-        # ── Convenience aliases for UI code ──────────────────────────────
-        # (Read-only views into GameController state — no separate state kept)
-        @property
-        def _game_running(self): return self.game_controller.game_running
-        @property
-        def _game_paused(self): return self.game_controller.game_paused
+        # ── Top-row Camera Card widgets ───────────────────────────────────
+        self._camera_card_val: QLabel = None
+        self._camera_card_sub: QLabel = None
+        self._camera_dot: QLabel = None
 
         # ── Setup GUI ─────────────────────────────────────────────────────
         self.setStyleSheet(MAIN_STYLESHEET)
         self._init_ui()
+
+        # ── Start Hand Tracker (after UI so signals are connected) ────────
+        tracker_ok = self.hand_tracker.start()
+        if tracker_ok:
+            self._add_log_entry("MediaPipe HandLandmarker initialized", "SYSTEM")
+        else:
+            self._add_log_entry("Hand Tracker: model file not found — tracking disabled", "WARN")
 
         # ── Initial log entries ───────────────────────────────────────────
         self._add_log_entry("System initialized", "SYSTEM")
@@ -115,6 +132,13 @@ class InteractiveTabletopDashboard(QMainWindow):
         else:
             self._add_log_entry("No secondary display — single-monitor mode", "WARN")
             self._update_projector_card(active=False)
+
+        # Initial camera state card update
+        self._update_camera_card(self.camera_manager.status_code, self.camera_manager.status_message)
+        if self.camera_manager.rtsp_url:
+            self._add_log_entry(f"RTSP camera configured: {self.camera_manager.masked_url}", "SYSTEM")
+        else:
+            self._add_log_entry("No RTSP camera URL configured", "INFO")
 
     # ── UI Construction ───────────────────────────────────────────────────────
 
@@ -157,7 +181,12 @@ class InteractiveTabletopDashboard(QMainWindow):
         self._display_page.log_requested.connect(self._add_log_entry)
         self.page_stack.addWidget(self._display_page)
 
-        # Indices 2–6 — Placeholder pages
+        # Index 2 — Camera Management (real page)
+        self._camera_page = CameraPage(self.camera_manager, self.hand_tracker, self)
+        self._camera_page.log_requested.connect(self._add_log_entry)
+        self.page_stack.addWidget(self._camera_page)
+
+        # Indices 3–7 — Placeholder pages
         for section in ["Games", "Settings", "Calibration", "Analytics", "System"]:
             self.page_stack.addWidget(PlaceholderPage(section))
 
@@ -206,6 +235,7 @@ class InteractiveTabletopDashboard(QMainWindow):
         menu_items = [
             ("Dashboard", "📊"),
             ("Display", "🖥️"),
+            ("Camera", "📷"),
             ("Games", "🎮"),
             ("Settings", "⚙️"),
             ("Calibration", "🎯"),
@@ -239,7 +269,7 @@ class InteractiveTabletopDashboard(QMainWindow):
             btn.setStyle(btn.style())
 
         self.page_stack.setCurrentIndex(index)
-        section_names = ["Dashboard", "Display", "Games", "Settings", "Calibration", "Analytics", "System"]
+        section_names = ["Dashboard", "Display", "Camera", "Games", "Settings", "Calibration", "Analytics", "System"]
         self._add_log_entry(f"Navigated to {section_names[index]} section", "INFO")
 
     def _create_top_bar(self) -> QWidget:
@@ -273,11 +303,11 @@ class InteractiveTabletopDashboard(QMainWindow):
         layout.addLayout(conn_layout)
         layout.addSpacing(20)
 
-        # Settings Icon Button
+        # Settings Icon Button (index 4)
         btn_settings = QPushButton("⚙️")
         btn_settings.setFixedSize(36, 36)
         btn_settings.setToolTip("Dashboard Settings")
-        btn_settings.clicked.connect(lambda: self._on_nav_clicked(3))
+        btn_settings.clicked.connect(lambda: self._on_nav_clicked(4))
         layout.addWidget(btn_settings)
 
         layout.addSpacing(10)
@@ -305,7 +335,13 @@ class InteractiveTabletopDashboard(QMainWindow):
         status_cards_layout.setSpacing(14)
 
         status_cards_layout.addWidget(self._create_card("STATUS", "All Systems Operational", "Green Indicator Active", "#00e676"))
-        status_cards_layout.addWidget(self._create_card("CAMERA", "Live Feed Active", "Simulated FPS: 30", "#00d2ff"))
+        
+        # Real Camera status card
+        self._camera_card_val = None
+        self._camera_card_sub = None
+        self._camera_dot = None
+        camera_card = self._create_camera_status_card()
+        status_cards_layout.addWidget(camera_card)
 
         # Projector card — stored so we can update it later
         self._projector_card_val = None
@@ -356,6 +392,81 @@ class InteractiveTabletopDashboard(QMainWindow):
 
         scroll_area.setWidget(container)
         return scroll_area
+
+    # ── Camera status card (top row) ─────────────────────────────────────────
+
+    def _create_camera_status_card(self) -> QFrame:
+        card = QFrame()
+        card.setObjectName("DashboardCard")
+
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(4)
+
+        top_layout = QHBoxLayout()
+        lbl_title = QLabel("CAMERA")
+        lbl_title.setObjectName("CardTitle")
+
+        self._camera_dot = QLabel()
+        self._camera_dot.setFixedSize(10, 10)
+        self._camera_dot.setStyleSheet("background-color: #ff1744; border-radius: 5px;")
+
+        top_layout.addWidget(lbl_title)
+        top_layout.addStretch()
+        top_layout.addWidget(self._camera_dot)
+
+        self._camera_card_val = QLabel("RTSP Disconnected")
+        self._camera_card_val.setObjectName("CardValue")
+
+        self._camera_card_sub = QLabel("Stream inactive")
+        self._camera_card_sub.setObjectName("CardSubtext")
+
+        layout.addLayout(top_layout)
+        layout.addWidget(self._camera_card_val)
+        layout.addWidget(self._camera_card_sub)
+
+        return card
+
+    def _update_camera_card(self, status_code: str, message: str = ""):
+        """Updates the top-row CAMERA status card to reflect live RTSP state."""
+        if self._camera_card_val is None or self._camera_dot is None:
+            return
+
+        if status_code == "CONNECTED":
+            fps = self.camera_manager.get_fps()
+            fps_str = f"FPS: {fps}" if fps > 0 else "FPS: 30"
+            self._camera_card_val.setText("RTSP Live")
+            self._camera_card_sub.setText(fps_str)
+            self._camera_dot.setStyleSheet("background-color: #00e676; border-radius: 5px;")
+        elif status_code == "RECONNECTING":
+            self._camera_card_val.setText("Reconnecting...")
+            self._camera_card_sub.setText("RTSP stream interrupted")
+            self._camera_dot.setStyleSheet("background-color: #ff9100; border-radius: 5px;")
+        elif status_code == "CONNECTING":
+            self._camera_card_val.setText("Connecting...")
+            self._camera_card_sub.setText("Negotiating stream")
+            self._camera_dot.setStyleSheet("background-color: #ffd600; border-radius: 5px;")
+        elif status_code == "NO_FRAME":
+            self._camera_card_val.setText("No Frames")
+            self._camera_card_sub.setText("No video received")
+            self._camera_dot.setStyleSheet("background-color: #ffb300; border-radius: 5px;")
+        elif status_code == "NO_URL":
+            self._camera_card_val.setText("No RTSP Stream")
+            self._camera_card_sub.setText("No RTSP URL configured")
+            self._camera_dot.setStyleSheet("background-color: #64748b; border-radius: 5px;")
+        else:
+            self._camera_card_val.setText("RTSP Disconnected")
+            self._camera_card_sub.setText("Stream inactive")
+            self._camera_dot.setStyleSheet("background-color: #ff1744; border-radius: 5px;")
+
+    @Slot(str, str)
+    def _on_camera_status_changed(self, status_code: str, message: str):
+        self._update_camera_card(status_code, message)
+
+    @Slot(float)
+    def _on_camera_fps_updated(self, fps: float):
+        if self.camera_manager.status_code == "CONNECTED" and self._camera_card_sub is not None:
+            self._camera_card_sub.setText(f"FPS: {fps}" if fps > 0 else "FPS: --")
 
     # ── Projector status card (top row) ──────────────────────────────────────
 
@@ -558,11 +669,13 @@ class InteractiveTabletopDashboard(QMainWindow):
         self._add_log_entry("Cursor Mode interaction activated", "ACTION")
 
     def _select_camera_mode_attempt(self):
-        self._add_log_entry("Camera Mode attempted (Unavailable in current stage)", "WARN")
+        self._add_log_entry("Camera Mode attempted (not yet available for game control)", "WARN")
         QMessageBox.information(
             self,
             "Camera Mode Unavailable",
-            "Camera Mode is not available yet.\n\nCamera tracking will be added in a future development stage.\nCursor Mode remains active."
+            "Camera Mode is not available yet.\n\n"
+            "Hand tracking is currently available only as a camera preview.\n\n"
+            "Cursor Mode remains active."
         )
 
     # ── Live Statistics Card ──────────────────────────────────────────────────
@@ -979,8 +1092,58 @@ class InteractiveTabletopDashboard(QMainWindow):
         else:
             super().keyPressEvent(event)
 
+    # ── Properties bridging to central GameController ────────────────────────
+
+    @property
+    def score(self) -> int:
+        return self.game_controller.score
+
+    @property
+    def hits(self) -> int:
+        return self.game_controller.hits
+
+    @property
+    def total_clicks(self) -> int:
+        return self.game_controller.attempts
+
+    @property
+    def attempts(self) -> int:
+        return self.game_controller.attempts
+
+    @property
+    def level(self) -> int:
+        return self.game_controller.level
+
+    @property
+    def time_left(self) -> int:
+        return self.game_controller.time_left
+
+    @time_left.setter
+    def time_left(self, val: int):
+        self.game_controller.time_left = val
+
+    @property
+    def game_running(self) -> bool:
+        return self.game_controller.game_running
+
+    @property
+    def game_paused(self) -> bool:
+        return self.game_controller.game_paused
+
+    @property
+    def game_over(self) -> bool:
+        return self.game_controller.game_over
+
+    def _on_timer_tick(self):
+        """Bridge for timer tick in testing."""
+        self.game_controller._on_timer_tick()
+
     def closeEvent(self, event):
-        """Ensure projector window is also closed when dashboard closes."""
+        """Ensure camera stream, hand tracker and projector window are safely closed."""
+        if hasattr(self, 'hand_tracker') and self.hand_tracker:
+            self.hand_tracker.stop()
+        if hasattr(self, 'camera_manager') and self.camera_manager:
+            self.camera_manager.disconnect()
         if self._projector_window:
             self._projector_window.close()
         super().closeEvent(event)

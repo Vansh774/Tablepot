@@ -20,14 +20,16 @@ from PySide6.QtWidgets import (
 
 from dashboard_styles import MAIN_STYLESHEET
 from projector_preview import ProjectorPreviewCard
-from interaction import CursorInteraction, CameraInteraction
+from interaction import CursorInteraction, CameraInteraction, InteractionManager
 from game import GameController
 from display_manager import DisplayManager
 from display_page import DisplayPage
 from camera import CameraManager, mask_rtsp_url
 from camera_page import CameraPage
-from hand_tracker import HandTracker
+from hand_tracker import HandTracker, HandTrackingResult
 from projector_view import ProjectorWindow
+from calibration_page import CalibrationPage
+from mapper import CoordinateMapper
 
 
 # ── Placeholder page for future sections ─────────────────────────────────────
@@ -96,10 +98,13 @@ class InteractiveTabletopDashboard(QMainWindow):
         self._selected_display = self.display_manager.get_default_projector_display()
 
         # ── Interaction Architecture ──────────────────────────────────────
-        self.cursor_controller = CursorInteraction(self.game_controller, self)
-        self.camera_controller = CameraInteraction(self.game_controller, self)
-        self.active_controller = self.cursor_controller
-        self.interaction_mode = "Cursor Mode"
+        self.interaction_manager = InteractionManager(self.game_controller, self)
+        self.cursor_controller = self.interaction_manager.cursor_adapter
+        self.camera_controller = self.interaction_manager.camera_adapter
+        self.active_controller = self.interaction_manager.camera_adapter
+        self.interaction_mode = "Both"
+        self.interaction_manager.interaction_occurred.connect(self._on_fingertip_interaction_occurred)
+        self.interaction_manager.dwell_updated.connect(self._on_dwell_updated)
 
         # ── Top-row Camera Card widgets ───────────────────────────────────
         self._camera_card_val: QLabel = None
@@ -186,11 +191,39 @@ class InteractiveTabletopDashboard(QMainWindow):
         self._camera_page.log_requested.connect(self._add_log_entry)
         self.page_stack.addWidget(self._camera_page)
 
-        # Indices 3–7 — Placeholder pages
-        for section in ["Games", "Settings", "Calibration", "Analytics", "System"]:
+        # Indices 3–4 — Placeholder pages (Games, Settings)
+        for section in ["Games", "Settings"]:
+            self.page_stack.addWidget(PlaceholderPage(section))
+
+        # Index 5 — Calibration (real page)
+        self._calibration_page = CalibrationPage(
+            self.camera_manager, self.display_manager, self.hand_tracker, self
+        )
+        self._calibration_page.log_requested.connect(self._add_log_entry)
+        self.page_stack.addWidget(self._calibration_page)
+
+        # Indices 6–7 — Placeholder pages (Analytics, System)
+        for section in ["Analytics", "System"]:
             self.page_stack.addWidget(PlaceholderPage(section))
 
         content_layout.addWidget(self.page_stack, 1)
+
+        # ── Coordinate Mapper & Fingertip Projector Tracking (Task 8) ─────
+        self.coordinate_mapper = CoordinateMapper(self._calibration_page._cal)
+        self._fingertip_mapping_enabled: bool = False
+
+        self._camera_page.fingertip_test_toggled.connect(self._on_fingertip_test_toggled)
+        self._calibration_page.fingertip_test_toggled.connect(self._on_fingertip_test_toggled)
+        self.hand_tracker.hand_result_updated.connect(self._on_hand_result_for_projector)
+
+        # Auto-configure Tabletop ROI if calibrated (Task 8.2)
+        if self._calibration_page._cal.is_calibrated:
+            self.hand_tracker.set_tabletop_roi_from_points(
+                self._calibration_page._cal.camera_points
+            )
+
+        self._calibration_page._cal.state_changed.connect(self._on_calibration_state_changed_for_tracker)
+        self.hand_tracker.stats_updated.connect(self._on_tracker_stats_updated)
 
         # Bottom Status Bar
         status_bar = self._create_status_bar()
@@ -971,6 +1004,10 @@ class InteractiveTabletopDashboard(QMainWindow):
         self._update_projector_card(active=True)
         self._display_page.set_projector_active(True)
 
+        # Notify calibration page so it can sync projector size / enable controls
+        if hasattr(self, '_calibration_page'):
+            self._calibration_page.set_projector_window(self._projector_window)
+
     def _launch_projector_with_test(self):
         """Launch projector (if needed) then switch to test pattern."""
         if self._projector_window is None:
@@ -1004,6 +1041,113 @@ class InteractiveTabletopDashboard(QMainWindow):
         self._update_projector_card(active=False)
         self._display_page.set_projector_active(False)
         self._add_log_entry("Projector window closed", "SYSTEM")
+
+        # Notify calibration page that projector is gone
+        if hasattr(self, '_calibration_page'):
+            self._calibration_page.set_projector_window(None)
+
+    # ── Fingertip Mapping Handlers (Task 8) ───────────────────────────────────
+
+    @Slot(bool)
+    def _on_fingertip_test_toggled(self, enabled: bool):
+        """Toggle real-time fingertip cursor projection on the projector window."""
+        self._fingertip_mapping_enabled = enabled
+        if hasattr(self, '_camera_page') and self._camera_page:
+            self._camera_page.set_fingertip_test_state(enabled)
+        if hasattr(self, '_calibration_page') and self._calibration_page:
+            self._calibration_page.set_fingertip_test_state(enabled)
+
+        if not enabled and self._projector_window:
+            self._projector_window.clear_fingertip_cursor()
+
+        self._add_log_entry(
+            f"Fingertip Mapping Test {'ENABLED' if enabled else 'DISABLED'}",
+            "ACTION"
+        )
+
+    @Slot(str)
+    def _on_calibration_state_changed_for_tracker(self, state: str):
+        if state == CalibrationState.CALIBRATED:
+            self.hand_tracker.set_tabletop_roi_from_points(
+                self._calibration_page._cal.camera_points
+            )
+            self._add_log_entry("HandTracker Tabletop ROI auto-configured from calibration", "SYSTEM")
+        else:
+            self.hand_tracker.clear_roi()
+            self._add_log_entry("HandTracker Tabletop ROI cleared", "SYSTEM")
+
+    @Slot(dict)
+    def _on_tracker_stats_updated(self, stats: dict):
+        if hasattr(self, '_camera_page') and self._camera_page:
+            self._camera_page.update_tracker_stats(stats)
+
+    @Slot(object)
+    def _on_hand_result_for_projector(self, result: HandTrackingResult):
+        """
+        Processes real-time index fingertip tracking result:
+        1. Evaluates homography readiness.
+        2. Transforms camera-space X/Y -> projector-space X/Y.
+        3. Clamps safely to projector canvas boundaries.
+        4. Updates projector cursor and dashboard telemetry.
+        """
+        is_calibrated = self.coordinate_mapper.is_ready
+        proj_x, proj_y = None, None
+
+        if result.hand_detected and result.index_pointer_active and is_calibrated:
+            px, py = self.coordinate_mapper.camera_to_projector(
+                result.index_tip_x, result.index_tip_y
+            )
+            if px is not None and py is not None:
+                # Clamp coordinates safely to projector canvas geometry
+                if self._projector_window is not None:
+                    pw, ph = self._projector_window.get_canvas_size()
+                    if pw > 0 and ph > 0:
+                        px = max(0.0, min(float(px), float(pw)))
+                        py = max(0.0, min(float(py), float(ph)))
+                proj_x, proj_y = px, py
+
+        # 1. Compute inverse mapped camera reference for dual crosshair debug
+        cam_ref_norm = None
+        if proj_x is not None and proj_y is not None and is_calibrated:
+            rx, ry = self.coordinate_mapper.projector_to_camera(proj_x, proj_y)
+            if rx is not None and ry is not None:
+                cam_ref_norm = (rx / 1280.0, ry / 720.0)
+
+        # Update Camera page telemetry readout & dual debug markers
+        if hasattr(self, '_camera_page') and self._camera_page:
+            self._camera_page.update_projector_mapping_telemetry(
+                result.hand_detected, proj_x, proj_y, is_calibrated, cam_ref_norm
+            )
+
+        # 2. Render fingertip cursor on physical projector display if active
+        if self._projector_window is not None:
+            should_show_cursor = self._fingertip_mapping_enabled or self.game_controller.game_running
+            if should_show_cursor and proj_x is not None and proj_y is not None:
+                self._projector_window.set_fingertip_cursor(proj_x, proj_y)
+            else:
+                self._projector_window.clear_fingertip_cursor()
+
+            # 3. Fingertip Gameplay Interaction Pipeline (Task 9)
+            pw, ph = self._projector_window.get_canvas_size()
+            if pw > 0 and ph > 0:
+                if proj_x is not None and proj_y is not None:
+                    self.interaction_manager.process_camera_fingertip(proj_x, proj_y, pw, ph)
+                else:
+                    self.interaction_manager.handle_camera_hand_lost()
+
+    @Slot(object)
+    def _on_fingertip_interaction_occurred(self, res):
+        from game_state import InteractionStatus
+        if res and res.status == InteractionStatus.HIT:
+            self._add_log_entry(
+                f"🎯 Fingertip Hit: {res.target_label} (+{res.points_awarded} pts, Score: {res.score})",
+                "GAME"
+            )
+
+    @Slot(str, float, float, float)
+    def _on_dwell_updated(self, target_id: str, progress: float, px: float, py: float):
+        if self._projector_window is not None:
+            self._projector_window.set_dwell_progress(target_id, progress)
 
     # ── Game Action Handlers ──────────────────────────────────────────────────
 

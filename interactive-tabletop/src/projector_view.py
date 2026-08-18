@@ -3,6 +3,10 @@
 Dedicated Projector Output Window for Interactive Tabletop System.
 Renders a standalone fullscreen game surface on the external monitor/projector display.
 Uses the shared GameController as the single source of truth for all game state.
+
+Task 7 extension:
+    Added CalibrationMode — displays the four calibration point markers.
+    Added Test Mapping marker — displays a crosshair at a mapped projector coordinate.
 """
 
 import math
@@ -22,6 +26,11 @@ class ProjectorCanvas(QWidget):
     Full-window canvas that renders the Circle Tapper game on the projector.
     Reads all game state from the shared GameController.
     Handles mouse interaction directly on the projector window.
+
+    Modes (mutually exclusive; set via properties):
+        Normal game mode  — default
+        Test pattern mode — set test_mode = True
+        Calibration mode  — set calibration_mode = True, current_point_idx = 0..3
     """
 
     def __init__(self, game_controller: GameController, parent=None):
@@ -31,6 +40,23 @@ class ProjectorCanvas(QWidget):
         self._hover_pos = QPoint(-100, -100)
         self._test_mode = False
         self.display_info: DisplayInfo = None
+
+        # ── Calibration mode state ─────────────────────────────────────────
+        self._calibration_mode: bool = False
+        self._cal_current_point: int = 0   # which dot is "active" (0-3)
+
+        # ── Test mapping marker ────────────────────────────────────────────
+        # When set, a crosshair is drawn at this projector pixel position.
+        self._test_marker_x: float = -1.0
+        self._test_marker_y: float = -1.0
+        self._test_marker_visible: bool = False
+
+        # Fingertip mapping cursor & Dwell progress
+        self._fingertip_cursor_x: float = -1.0
+        self._fingertip_cursor_y: float = -1.0
+        self._fingertip_cursor_visible: bool = False
+        self._dwell_target_id: Optional[str] = None
+        self._dwell_progress: float = 0.0
 
         # START GAME button — visible during test pattern mode
         self.btn_start = QPushButton("▶  START GAME", self)
@@ -78,6 +104,8 @@ class ProjectorCanvas(QWidget):
         except Exception:
             pass
 
+    # ── Mode properties ───────────────────────────────────────────────────────
+
     @property
     def test_mode(self) -> bool:
         return self._test_mode
@@ -85,12 +113,104 @@ class ProjectorCanvas(QWidget):
     @test_mode.setter
     def test_mode(self, enabled: bool):
         self._test_mode = enabled
+        if enabled:
+            self._calibration_mode = False
         if hasattr(self, 'btn_start'):
             if self._test_mode:
                 self.btn_start.show()
             else:
                 self.btn_start.hide()
         self.update()
+
+    @property
+    def calibration_mode(self) -> bool:
+        return self._calibration_mode
+
+    def set_calibration_mode(self, active: bool, current_point_idx: int = 0):
+        """
+        Enable or disable calibration pattern mode.
+
+        Args:
+            active:            True to show the 4-point calibration pattern.
+            current_point_idx: Which of the 4 points is currently being captured (0-3).
+                               The active dot is rendered more prominently.
+        """
+        self._calibration_mode = active
+        self._cal_current_point = max(0, min(current_point_idx, 3))
+        if active:
+            self._test_mode = False
+            self.btn_start.hide()
+        self._test_marker_visible = False
+        self.update()
+
+    def set_test_marker(self, proj_x: float, proj_y: float):
+        """
+        Show a crosshair at the given projector pixel position during mapping test.
+        Call with (-1, -1) to hide the marker.
+        """
+        if proj_x < 0 or proj_y < 0:
+            self._test_marker_visible = False
+        else:
+            self._test_marker_x = proj_x
+            self._test_marker_y = proj_y
+            self._test_marker_visible = True
+        self.update()
+
+    def clear_test_marker(self):
+        """Hide the test mapping marker."""
+        self._test_marker_visible = False
+        self.update()
+
+    def set_fingertip_cursor(self, proj_x: float, proj_y: float):
+        """
+        Position and display the mapped index fingertip cursor on the projector canvas.
+        Coordinates are in projector-space pixels.
+        """
+        if proj_x < 0 or proj_y < 0:
+            self._fingertip_cursor_visible = False
+        else:
+            w, h = self.width(), self.height()
+            if w > 0 and h > 0:
+                self._fingertip_cursor_x = max(0.0, min(float(proj_x), float(w)))
+                self._fingertip_cursor_y = max(0.0, min(float(proj_y), float(h)))
+            else:
+                self._fingertip_cursor_x = float(proj_x)
+                self._fingertip_cursor_y = float(proj_y)
+            self._fingertip_cursor_visible = True
+        self.update()
+
+    def clear_fingertip_cursor(self):
+        """Hide the projected fingertip cursor when hand is lost or test disabled."""
+        if self._fingertip_cursor_visible:
+            self._fingertip_cursor_visible = False
+            self._dwell_progress = 0.0
+            self._dwell_target_id = None
+            self.update()
+
+    def set_dwell_progress(self, target_id: str, progress: float):
+        """Updates dwell progress (0.0 .. 1.0) on the target under fingertip."""
+        self._dwell_target_id = target_id if target_id else None
+        self._dwell_progress = max(0.0, min(1.0, float(progress)))
+        self.update()
+
+    # ── Calibration point geometry helper ────────────────────────────────────
+
+    def _calibration_points(self, w: int, h: int):
+        """
+        Compute the four calibration point positions (TL, TR, BR, BL)
+        in projector pixel coordinates using the same 8% inset as CalibrationManager.
+        """
+        from calibration import _INSET_FRAC
+        ix = w * _INSET_FRAC
+        iy = h * _INSET_FRAC
+        return [
+            (ix,     iy    ),   # 0: TL
+            (w - ix, iy    ),   # 1: TR
+            (w - ix, h - iy),   # 2: BR
+            (ix,     h - iy),   # 3: BL
+        ]
+
+    # ── Game canvas helpers ───────────────────────────────────────────────────
 
     @property
     def targets(self):
@@ -123,7 +243,7 @@ class ProjectorCanvas(QWidget):
     def mousePressEvent(self, event):
         if event.button() != Qt.LeftButton:
             return
-        if self.test_mode:
+        if self.test_mode or self._calibration_mode:
             return
 
         pos = event.position().toPoint()
@@ -162,6 +282,15 @@ class ProjectorCanvas(QWidget):
         for y in range(0, h, grid_size):
             painter.drawLine(0, y, w, y)
 
+        # ── CALIBRATION MODE ─────────────────────────────────────────────────
+        if self._calibration_mode:
+            self._paint_calibration_pattern(painter, w, h)
+            if self._test_marker_visible:
+                self._paint_test_marker(painter)
+            if self._fingertip_cursor_visible:
+                self._paint_fingertip_cursor(painter)
+            return
+
         # ── Outer border glow ──
         running = self.controller.game_running
         paused = self.controller.game_paused
@@ -172,6 +301,10 @@ class ProjectorCanvas(QWidget):
         # ── TEST PATTERN ──────────────────────────────────────────────────────
         if self._test_mode:
             self._paint_test_pattern(painter, w, h)
+            if self._test_marker_visible:
+                self._paint_test_marker(painter)
+            if self._fingertip_cursor_visible:
+                self._paint_fingertip_cursor(painter)
             return
 
         # ── TARGETS ──────────────────────────────────────────────────────────
@@ -202,6 +335,19 @@ class ProjectorCanvas(QWidget):
             painter.setBrush(body_brush)
             painter.setPen(QPen(QColor("#ffffff"), 2.5 if t.is_hovered else 1.5))
             painter.drawEllipse(QPoint(tx, ty), int(r), int(r))
+
+            # Dwell Progress Ring (Task 9.1)
+            if self._dwell_target_id == t.id and self._dwell_progress > 0.0:
+                prog_r = r + 8.0
+                rect_prog = QRectF(tx - prog_r, ty - prog_r, prog_r * 2.0, prog_r * 2.0)
+                # Background track
+                painter.setBrush(Qt.NoBrush)
+                painter.setPen(QPen(QColor(255, 255, 255, 45), 4))
+                painter.drawEllipse(QPoint(tx, ty), int(prog_r), int(prog_r))
+                # Active filling progress arc (90 deg is top, goes clockwise)
+                span_angle = int(-360 * 16 * self._dwell_progress)
+                painter.setPen(QPen(QColor("#00e676"), 4.5, Qt.SolidLine, Qt.RoundCap))
+                painter.drawArc(rect_prog, 90 * 16, span_angle)
 
             # Inner ring
             painter.setPen(QPen(QColor("#ffffff"), 2))
@@ -252,6 +398,121 @@ class ProjectorCanvas(QWidget):
                 Qt.AlignCenter,
                 f"Score: {self.controller.score}   |   Hits: {self.controller.hits}"
             )
+
+        # ── Test mapping marker (game mode, if somehow triggered) ──────────
+        if self._test_marker_visible:
+            self._paint_test_marker(painter)
+
+        # ── Fingertip cursor overlay ───────────────────────────────────────
+        if self._fingertip_cursor_visible:
+            self._paint_fingertip_cursor(painter)
+
+    # ── Calibration Pattern ───────────────────────────────────────────────────
+
+    def _paint_calibration_pattern(self, painter: QPainter, w: int, h: int):
+        """Draw the four-point calibration pattern on the projector."""
+        # Solid black background (override grid)
+        painter.fillRect(0, 0, w, h, QColor("#050608"))
+
+        # Title bar at top center
+        painter.setPen(QColor("#00d2ff"))
+        painter.setFont(QFont("Segoe UI", 14, QFont.Bold))
+        painter.drawText(
+            QRectF(0, 18, w, 28), Qt.AlignCenter,
+            "CALIBRATION MODE  —  Look at the projected dot, then click it in the camera preview"
+        )
+
+        # Thin border
+        painter.setPen(QPen(QColor("#1e293b"), 2))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawRect(4, 4, w - 8, h - 8)
+
+        cal_pts = self._calibration_points(w, h)
+        labels  = ["1\nTOP-LEFT", "2\nTOP-RIGHT", "3\nBOTTOM-RIGHT", "4\nBOTTOM-LEFT"]
+        label_names = ["1", "2", "3", "4"]
+
+        for idx, ((cx, cy), lbl) in enumerate(zip(cal_pts, labels)):
+            is_active    = (idx == self._cal_current_point)
+            is_captured  = (idx < self._cal_current_point)
+
+            if is_active:
+                # Bright pulsing look (just use brighter colours)
+                dot_color  = QColor("#ffd600")
+                ring_color = QColor(255, 214, 0, 120)
+                ring_r     = 42
+                dot_r      = 18
+                label_color = QColor("#ffd600")
+                status_text = f"▶ CAPTURE NOW"
+            elif is_captured:
+                dot_color  = QColor("#00e676")
+                ring_color = QColor(0, 230, 118, 60)
+                ring_r     = 28
+                dot_r      = 12
+                label_color = QColor("#00e676")
+                status_text = "✓ CAPTURED"
+            else:
+                dot_color  = QColor("#2a3450")
+                ring_color = QColor(42, 52, 80, 80)
+                ring_r     = 28
+                dot_r      = 12
+                label_color = QColor("#475569")
+                status_text = "PENDING"
+
+            cxi = int(cx)
+            cyi = int(cy)
+
+            # Outer glow ring
+            painter.setBrush(QBrush(ring_color))
+            painter.setPen(Qt.NoPen)
+            painter.drawEllipse(QPoint(cxi, cyi), ring_r, ring_r)
+
+            # Main dot
+            painter.setBrush(QBrush(dot_color))
+            if is_active:
+                painter.setPen(QPen(QColor("#ffffff"), 3))
+            else:
+                painter.setPen(QPen(QColor("#475569"), 1.5))
+            painter.drawEllipse(QPoint(cxi, cyi), dot_r, dot_r)
+
+            # Inner white center (crosshair reference)
+            painter.setBrush(QBrush(QColor("#ffffff")))
+            painter.setPen(Qt.NoPen)
+            painter.drawEllipse(QPoint(cxi, cyi), 4, 4)
+
+            # Corner direction lines
+            line_len = 48 if is_active else 32
+            painter.setPen(QPen(label_color, 1.5))
+            # Horizontal arm away from corner
+            if cx < w / 2:
+                painter.drawLine(cxi + dot_r + 4, cyi, cxi + dot_r + 4 + line_len, cyi)
+            else:
+                painter.drawLine(cxi - dot_r - 4, cyi, cxi - dot_r - 4 - line_len, cyi)
+            # Vertical arm away from corner
+            if cy < h / 2:
+                painter.drawLine(cxi, cyi + dot_r + 4, cxi, cyi + dot_r + 4 + line_len)
+            else:
+                painter.drawLine(cxi, cyi - dot_r - 4, cxi, cyi - dot_r - 4 - line_len)
+
+            # Point number label
+            font_num = QFont("Segoe UI", 16 if is_active else 11, QFont.Bold)
+            painter.setFont(font_num)
+            painter.setPen(label_color)
+            num_rect = QRectF(cxi - 40, cyi + dot_r + 8, 80, 30)
+            painter.drawText(num_rect, Qt.AlignCenter, label_names[idx])
+
+            # Status text under number
+            font_st = QFont("Segoe UI", 9)
+            painter.setFont(font_st)
+            painter.setPen(label_color)
+            st_rect = QRectF(cxi - 70, cyi + dot_r + 40, 140, 20)
+            painter.drawText(st_rect, Qt.AlignCenter, status_text)
+
+        # Progress bar at bottom
+        n_captured = self._cal_current_point
+        prog_text = f"Progress: {n_captured} / 4 points captured"
+        painter.setPen(QColor("#94a3b8"))
+        painter.setFont(QFont("Segoe UI", 11))
+        painter.drawText(QRectF(0, h - 36, w, 28), Qt.AlignCenter, prog_text)
 
     def _paint_test_pattern(self, painter: QPainter, w: int, h: int):
         """Draws the projector test / calibration pattern."""
@@ -312,6 +573,89 @@ class ProjectorCanvas(QWidget):
         painter.setFont(QFont("Segoe UI", 11))
         painter.drawText(QRectF(0, h * 0.18 + 92, w, 28), Qt.AlignCenter, res_text)
 
+    def _paint_test_marker(self, painter: QPainter):
+        """Draw a green crosshair at the mapped projector test position."""
+        mx = int(self._test_marker_x)
+        my = int(self._test_marker_y)
+        r  = 22
+
+        # Outer glow
+        painter.setBrush(QBrush(QColor(0, 230, 118, 60)))
+        painter.setPen(Qt.NoPen)
+        painter.drawEllipse(QPoint(mx, my), r + 10, r + 10)
+
+        # Circle
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(QColor("#00e676"), 3))
+        painter.drawEllipse(QPoint(mx, my), r, r)
+
+        # Crosshair lines
+        arm = 40
+        painter.setPen(QPen(QColor("#00e676"), 2))
+        painter.drawLine(mx - arm, my, mx - r - 2, my)
+        painter.drawLine(mx + r + 2, my, mx + arm, my)
+        painter.drawLine(mx, my - arm, mx, my - r - 2)
+        painter.drawLine(mx, my + r + 2, mx, my + arm)
+
+        # Inner dot
+        painter.setBrush(QBrush(QColor("#00e676")))
+        painter.setPen(Qt.NoPen)
+        painter.drawEllipse(QPoint(mx, my), 5, 5)
+
+        # Label
+        painter.setPen(QColor("#00e676"))
+        painter.setFont(QFont("Segoe UI", 10, QFont.Bold))
+        painter.drawText(
+            QRectF(mx - 60, my + r + 6, 120, 22),
+            Qt.AlignCenter,
+            f"TEST  ({mx}, {my})"
+        )
+
+    def _paint_fingertip_cursor(self, painter: QPainter):
+        """
+        Renders a high-visibility, crisp projected fingertip cursor on the projector surface.
+        Visual style:
+          - Outer magenta glow ring
+          - Precision magenta ring with crosshairs (───●───)
+          - Solid bright center focal point
+          - Clean coordinate text badge
+        """
+        fx = int(self._fingertip_cursor_x)
+        fy = int(self._fingertip_cursor_y)
+        r = 16
+
+        # 1. Outer glow ring
+        painter.setBrush(QBrush(QColor(255, 0, 220, 45)))
+        painter.setPen(Qt.NoPen)
+        painter.drawEllipse(QPoint(fx, fy), r + 12, r + 12)
+
+        # 2. Main precision ring
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(QColor("#ff00dc"), 2.5))
+        painter.drawEllipse(QPoint(fx, fy), r, r)
+
+        # 3. Precision crosshair arms (───●───)
+        arm = 32
+        painter.setPen(QPen(QColor("#00d2ff"), 2))
+        painter.drawLine(fx - arm, fy, fx - r - 2, fy)
+        painter.drawLine(fx + r + 2, fy, fx + arm, fy)
+        painter.drawLine(fx, fy - arm, fx, fy - r - 2)
+        painter.drawLine(fx, fy + r + 2, fx, fy + arm)
+
+        # 4. Center bright dot
+        painter.setBrush(QBrush(QColor("#ffffff")))
+        painter.setPen(QPen(QColor("#ff00dc"), 1))
+        painter.drawEllipse(QPoint(fx, fy), 4, 4)
+
+        # 5. Crisp label badge below cursor
+        painter.setPen(QColor("#00d2ff"))
+        painter.setFont(QFont("Segoe UI", 9, QFont.Bold))
+        painter.drawText(
+            QRectF(fx - 65, fy + r + 5, 130, 18),
+            Qt.AlignCenter,
+            f"FINGER ({fx}, {fy})"
+        )
+
 
 # ── Projector Window ──────────────────────────────────────────────────────────
 
@@ -350,6 +694,36 @@ class ProjectorWindow(QMainWindow):
     def set_test_mode(self, enabled: bool):
         self.canvas.test_mode = enabled
         self.canvas.update()
+
+    def set_calibration_mode(self, active: bool, current_point_idx: int = 0):
+        """Delegate to canvas."""
+        self.canvas.set_calibration_mode(active, current_point_idx)
+
+    def set_test_marker(self, proj_x: float, proj_y: float):
+        """Show (or hide) the green mapping test marker on the projector."""
+        self.canvas.set_test_marker(proj_x, proj_y)
+
+    def clear_test_marker(self):
+        self.canvas.clear_test_marker()
+
+    def set_fingertip_cursor(self, proj_x: float, proj_y: float):
+        """Position and display the mapped index fingertip cursor on the projector."""
+        if hasattr(self, 'canvas') and self.canvas:
+            self.canvas.set_fingertip_cursor(proj_x, proj_y)
+
+    def clear_fingertip_cursor(self):
+        """Hide the projected fingertip cursor."""
+        if hasattr(self, 'canvas') and self.canvas:
+            self.canvas.clear_fingertip_cursor()
+
+    def set_dwell_progress(self, target_id: str, progress: float):
+        """Updates dwell progress on the canvas."""
+        if hasattr(self, 'canvas') and self.canvas:
+            self.canvas.set_dwell_progress(target_id, progress)
+
+    def get_canvas_size(self):
+        """Return the actual (width, height) of the canvas widget."""
+        return self.canvas.width(), self.canvas.height()
 
     def toggle_fullscreen(self):
         if self.isFullScreen():

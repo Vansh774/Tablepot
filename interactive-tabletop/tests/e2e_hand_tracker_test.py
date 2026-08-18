@@ -42,12 +42,26 @@ assert ok, 'HandTracker.start() returned False'
 print('PASS 4: HandTracker.start() returned True')
 
 # 6. Process a synthetic blank white frame (no hand)
+from PySide6.QtCore import QEventLoop, QTimer
 blank = np.ones((720, 1280, 3), dtype=np.uint8) * 200
-result = tracker._process_frame(blank)
+
+received_result = []
+loop = QEventLoop()
+def on_result(r):
+    received_result.append(r)
+    loop.quit()
+
+tracker.hand_result_updated.connect(on_result)
+cm.frame_received.emit(blank)
+QTimer.singleShot(1500, loop.quit)
+loop.exec()
+
+assert len(received_result) > 0, "No result received from worker thread"
+result = received_result[0]
 assert isinstance(result, HandTrackingResult)
 assert result.frame_width == 1280
 assert result.frame_height == 720
-print('PASS 5: _process_frame() returned HandTrackingResult')
+print('PASS 5: HandTracker processed frame & returned HandTrackingResult')
 print('  hand_detected:', result.hand_detected, '(expected False for blank frame)')
 print('  index_tip_detected:', result.index_tip_detected)
 print('  frame_width:', result.frame_width)
